@@ -2045,9 +2045,9 @@ def _discover_environments() -> list:
     except OSError:
         return ["prod"]
     for envrc_match in pat.finditer(envrc_text):
-        var = envrc_match.group(1).lower()
+        envrc_key = envrc_match.group(1).lower()
         for env in canonical_order:
-            if var.endswith("_" + env):
+            if envrc_key.endswith("_" + env):
                 found.add(env)
                 break
     # 'prod' and 'uat' are ALWAYS offered. The suffix scan only finds envs that
@@ -2719,12 +2719,12 @@ def _parse_envrc(path: str) -> dict:
                 line_match = pat.match(source_line)
                 if not line_match or line_match.group(1) not in _RP_ENVRC_KEYS:
                     continue
-                v = line_match.group(2)
-                if v[:1] in ("\"", "'") and v[-1:] == v[:1]:
-                    v = v[1:-1]
-                if "$(" in v or "`" in v or v.startswith("$"):
+                line_value = line_match.group(2)
+                if line_value[:1] in ("\"", "'") and line_value[-1:] == line_value[:1]:
+                    line_value = line_value[1:-1]
+                if "$(" in line_value or "`" in line_value or line_value.startswith("$"):
                     continue
-                out[line_match.group(1)] = v
+                out[line_match.group(1)] = line_value
     except OSError:
         return {}
     return out
@@ -3089,15 +3089,15 @@ def dbx_run_targets(client, run_id: int) -> list:
     jc_dest = {}
     for job_cluster in (run_detail.job_clusters or []):
         if job_cluster.new_cluster:
-            d = _dbx_log_dest(job_cluster.new_cluster.cluster_log_conf)
-            if d:
-                jc_dest[job_cluster.job_cluster_key] = d
+            log_destination = _dbx_log_dest(job_cluster.new_cluster.cluster_log_conf)
+            if log_destination:
+                jc_dest[job_cluster.job_cluster_key] = log_destination
     bases = set(_DBX_DEFAULT_LOG_BASES) | set(jc_dest.values())
 
     seen, targets = set(), []
     for run_task in (run_detail.tasks or []):
-        ci = run_task.cluster_instance
-        cid = ci.cluster_id if ci else None
+        cluster_instance = run_task.cluster_instance
+        cid = cluster_instance.cluster_id if cluster_instance else None
         if not cid or cid in seen:
             continue
         seen.add(cid)
