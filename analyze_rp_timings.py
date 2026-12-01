@@ -8,14 +8,14 @@ Usage:
     python3 analyze_rp_timings.py "<url1>,<url2>,<url3>"       # Compare 3 launches
     python3 analyze_rp_timings.py "<url1>,<url2>,<url3>,<url4>" # Compare 4 launches
     python3 analyze_rp_timings.py --key "frequency-cap-detail" "<url>"
-    
+
 Example:
     export RP_TOKEN="your_token_here"
     python3 analyze_rp_timings.py "https://ads-report-portal.staging.hulu.com/ui/#ad-apps-automation/launches/all/1527175"
-    
+
     # Compare multiple launches (comma-separated, no spaces):
     python3 analyze_rp_timings.py "https://.../1527175,https://.../1527200,https://.../1527300"
-    
+
     # Group by presence of 'frequency-cap-detail' key in payload:
     python3 analyze_rp_timings.py --key "frequency-cap-detail" "https://.../launches/all/1527175"
 
@@ -57,7 +57,7 @@ PORT = 9999
 def extract_launch_id(url: str) -> str:
     """
     Extract launch ID from Report Portal URL.
-    
+
     Supported formats:
       - https://ads-report-portal.staging.hulu.com/ui/#ad-apps-automation/launches/all/1527175
       - https://ads-report-portal.staging.hulu.com/ui/#ad-apps-automation/launches/all/d77db9ee-24cc-40b1-8829-6a5c24f04abe
@@ -69,54 +69,54 @@ def extract_launch_id(url: str) -> str:
     match = re.search(r'launches/(?:all/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', url, re.I)
     if match:
         return match.group(1)
-    
+
     # Handle full Report Portal UI URLs with numeric ID: /launches/all/123
     match = re.search(r'launches/(?:all/)?(\d+)', url)
     if match:
         return match.group(1)
-    
+
     # Handle API URLs with launchId parameter (UUID or numeric)
     match = re.search(r'launchId=([0-9a-f-]+)', url, re.I)
     if match:
         return match.group(1)
-    
+
     # Handle plain launch ID (UUID format)
     uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
     if re.match(uuid_pattern, url.strip(), re.I):
         return url.strip()
-    
+
     # Handle plain numeric ID
     if url.strip().isdigit():
         return url.strip()
-    
+
     raise ValueError(f"Could not extract launch ID from URL: {url}")
 
 
 def resolve_launch_id(launch_id: str) -> dict:
     """Resolve launch ID and fetch launch info including start time.
-    
+
     Returns dict with: numeric_id, uuid, start_time (epoch ms), start_time_str
     """
     api_base = API_BASE.rsplit('/log', 1)[0]  # Remove /log from the end
-    
+
     # Check if it's a UUID
     uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
     is_uuid = bool(re.match(uuid_pattern, launch_id, re.I))
-    
+
     if is_uuid:
         url = f"{api_base}/launch/uuid/{launch_id}"
     else:
         url = f"{api_base}/launch/{launch_id}"
-    
+
     req = urllib.request.Request(url)
     req.add_header("Authorization", f"Bearer {TOKEN}")
-    
+
     with urllib.request.urlopen(req) as response:
         data = json.loads(response.read().decode())
         numeric_id = str(data['id'])
         start_time_raw = data.get('startTime', 0)
         la_tz = ZoneInfo("America/Los_Angeles")
-        
+
         # Handle both ISO string and epoch ms formats
         if isinstance(start_time_raw, str):
             start_dt = datetime.fromisoformat(start_time_raw.replace('Z', '+00:00')).astimezone(la_tz)
@@ -124,14 +124,14 @@ def resolve_launch_id(launch_id: str) -> dict:
         else:
             start_time = int(start_time_raw)
             start_dt = datetime.fromtimestamp(start_time / 1000, tz=timezone.utc).astimezone(la_tz)
-        
+
         start_time_str = start_dt.strftime("%m/%d %H:%M")
-        
+
         if is_uuid:
             print(f"  Resolved UUID {launch_id} -> ID {numeric_id}, started {start_time_str}")
         else:
             print(f"  Launch {numeric_id}, started {start_time_str}")
-        
+
         return {
             'numeric_id': numeric_id,
             'uuid': data.get('uuid', launch_id),
@@ -146,20 +146,20 @@ def fetch_logs(launch_id: str, max_retries: int = 3, with_responses: bool = Fals
         base_url = f"{API_BASE}?filter.eq.launchId={launch_id}"
     else:
         base_url = f"{API_BASE}?filter.eq.launchId={launch_id}&filter.cnt.message=Duration"
-    
+
     all_content = []
     page = 1
     page_size = 2000
     total_pages = 1
-    
+
     while page <= total_pages:
         url = f"{base_url}&page.size={page_size}&page.page={page}"
-        
+
         for attempt in range(max_retries):
             try:
                 req = urllib.request.Request(url)
                 req.add_header("Authorization", f"Bearer {TOKEN}")
-                
+
                 with urllib.request.urlopen(req, timeout=_RP_HTTP_TIMEOUT_SECS) as response:
                     data = json.loads(response.read().decode())
                     all_content.extend(data.get('content', []))
@@ -173,16 +173,16 @@ def fetch_logs(launch_id: str, max_retries: int = 3, with_responses: bool = Fals
                     time.sleep(_RP_FETCH_RETRY_BACKOFF_SECS)
                 else:
                     raise
-        
+
         page += 1
-    
+
     return {'content': all_content, 'page': {'totalElements': len(all_content)}}
 
 
 def analyze_timings(logs_data: dict, payload_key: str = None) -> dict:
     """
     Extract endpoint timings from logs.
-    
+
     If payload_key is specified:
     - Groups endpoints by URL + presence of key in payload
     - Filters out 4xx error responses
@@ -190,18 +190,18 @@ def analyze_timings(logs_data: dict, payload_key: str = None) -> dict:
     """
     if payload_key:
         return _analyze_timings_with_key(logs_data, payload_key)
-    
+
     endpoint_timings = defaultdict(list)
-    
+
     for log in logs_data.get('content', []):
         message = log.get('message', '')
-        
+
         # Try REQUEST: format first (most common)
         if message.startswith('REQUEST:'):
             method_match = re.search(r'Method:\s*(POST|GET|PUT|DELETE|PATCH)', message)
             url_match = re.search(r'URL:\s*(\S+)', message)
             duration_match = re.search(r'Duration:\s*([0-9.]+)s', message)
-            
+
             if method_match and url_match and duration_match:
                 method = method_match.group(1)
                 url = url_match.group(1)
@@ -209,7 +209,7 @@ def analyze_timings(logs_data: dict, payload_key: str = None) -> dict:
                 endpoint = f'{method} {url}'
                 endpoint_timings[endpoint].append(duration)
             continue
-        
+
         # Fallback: numbered format "1. POST http://..."
         lines = message.split('\n')
         for i, line in enumerate(lines):
@@ -218,54 +218,54 @@ def analyze_timings(logs_data: dict, payload_key: str = None) -> dict:
                 method = endpoint_match.group(1)
                 url = endpoint_match.group(2).strip()
                 endpoint = f'{method} {url}'
-                
+
                 if i + 1 < len(lines):
                     duration_match = re.search(r'Duration:\s+([0-9.]+)s', lines[i + 1])
                     if duration_match:
                         duration = float(duration_match.group(1))
                         endpoint_timings[endpoint].append(duration)
-    
+
     return endpoint_timings
 
 
 def _analyze_timings_with_key(logs_data: dict, payload_key: str) -> dict:
     """
     Analyze timings with payload key grouping and 4xx filtering.
-    
+
     Groups by: endpoint URL + whether payload contains the specified key.
     Filters out: requests that resulted in 4xx status codes.
     """
     endpoint_timings = defaultdict(list)
-    
+
     # Group logs by itemId to correlate REQUEST/RESPONSE
     logs_by_item = defaultdict(list)
     for log in logs_data.get('content', []):
         item_id = log.get('itemId')
         if item_id:
             logs_by_item[item_id].append(log)
-    
+
     # Process each item's logs
     for item_id, logs in logs_by_item.items():
         # Find REQUEST logs with Duration
         for log in logs:
             message = log.get('message', '')
-            
+
             if not message.startswith('REQUEST:'):
                 continue
-            
+
             # Parse REQUEST log
             method_match = re.search(r'Method:\s*(POST|GET|PUT|DELETE|PATCH)', message)
             url_match = re.search(r'URL:\s*(\S+)', message)
             payload_match = re.search(r'Payload:\s*(\{.*\})', message, re.DOTALL)
             duration_match = re.search(r'Duration:\s*([0-9.]+)s', message)
-            
+
             if not (method_match and url_match and duration_match):
                 continue
-            
+
             method = method_match.group(1)
             url = url_match.group(1)
             duration = float(duration_match.group(1))
-            
+
             # Check for key in payload
             has_key = False
             if payload_match:
@@ -274,7 +274,7 @@ def _analyze_timings_with_key(logs_data: dict, payload_key: str) -> dict:
                     has_key = _check_key_in_payload(payload, payload_key)
                 except json.JSONDecodeError:
                     pass
-            
+
             # Find corresponding RESPONSE to check status
             response_status = None
             for resp_log in logs:
@@ -284,16 +284,16 @@ def _analyze_timings_with_key(logs_data: dict, payload_key: str) -> dict:
                     if status_match:
                         response_status = int(status_match.group(1))
                         break
-            
+
             # Filter out 4xx errors
             if response_status and 400 <= response_status < 500:
                 continue
-            
+
             # Create endpoint key with key presence indicator
             key_indicator = f" [with {payload_key}]" if has_key else f" [without {payload_key}]"
             endpoint = f'{method} {url}{key_indicator}'
             endpoint_timings[endpoint].append(duration)
-    
+
     return endpoint_timings
 
 
@@ -321,7 +321,7 @@ def _normalize_payload(payload: dict) -> str:
 def analyze_timings_detailed(logs_data: dict) -> dict:
     """
     Extract endpoint timings with detailed payload breakdown.
-    
+
     Returns dict with structure:
     {
         'endpoint': {
@@ -333,23 +333,23 @@ def analyze_timings_detailed(logs_data: dict) -> dict:
     }
     """
     endpoint_data = defaultdict(lambda: {'durations': [], 'by_payload': defaultdict(list)})
-    
+
     for log in logs_data.get('content', []):
         message = log.get('message', '')
-        
+
         # Try REQUEST: format first (most common)
         if message.startswith('REQUEST:'):
             method_match = re.search(r'Method:\s*(POST|GET|PUT|DELETE|PATCH)', message)
             url_match = re.search(r'URL:\s*(\S+)', message)
             duration_match = re.search(r'Duration:\s*([0-9.]+)s', message)
             payload_match = re.search(r'Payload:\s*(\{.*\})', message, re.DOTALL)
-            
+
             if method_match and url_match and duration_match:
                 method = method_match.group(1)
                 url = url_match.group(1)
                 duration = float(duration_match.group(1))
                 endpoint = f'{method} {url}'
-                
+
                 # Extract and normalize payload
                 payload_str = "(no payload)"
                 if payload_match:
@@ -358,11 +358,11 @@ def analyze_timings_detailed(logs_data: dict) -> dict:
                         payload_str = _normalize_payload(payload)
                     except json.JSONDecodeError:
                         payload_str = "(invalid json)"
-                
+
                 endpoint_data[endpoint]['durations'].append(duration)
                 endpoint_data[endpoint]['by_payload'][payload_str].append(duration)
             continue
-        
+
         # Fallback: numbered format "1. POST http://..."
         lines = message.split('\n')
         for i, line in enumerate(lines):
@@ -371,14 +371,14 @@ def analyze_timings_detailed(logs_data: dict) -> dict:
                 method = endpoint_match.group(1)
                 url = endpoint_match.group(2).strip()
                 endpoint = f'{method} {url}'
-                
+
                 if i + 1 < len(lines):
                     duration_match = re.search(r'Duration:\s+([0-9.]+)s', lines[i + 1])
                     if duration_match:
                         duration = float(duration_match.group(1))
                         endpoint_data[endpoint]['durations'].append(duration)
                         endpoint_data[endpoint]['by_payload']["(no payload)"].append(duration)
-    
+
     return endpoint_data
 
 
@@ -386,7 +386,7 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
     """Generate HTML report."""
     total_logs = logs_data.get('page', {}).get('totalElements', 0)
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    
+
     rows = []
     for endpoint in sorted(endpoint_timings.keys()):
         durations = endpoint_timings[endpoint]
@@ -394,10 +394,10 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
         min_duration = min(durations)
         max_duration = max(durations)
         count = len(durations)
-        
+
         method = endpoint.split()[0]
         method_class = method.lower()
-        
+
         # Handle key indicator in endpoint name
         endpoint_url = endpoint.split(' ', 1)[1]
         key_badge = ""
@@ -408,7 +408,7 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
             elif f"[without {payload_key}]" in endpoint_url:
                 key_badge = f'<span class="key-badge without-key">without {payload_key}</span>'
                 endpoint_url = endpoint_url.replace(f" [without {payload_key}]", "")
-        
+
         rows.append(f"""
             <tr>
                 <td><span class="method {method_class}">{method}</span></td>
@@ -419,7 +419,7 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
                 <td class="number">{max_duration:.3f}s</td>
             </tr>
         """)
-    
+
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -580,9 +580,9 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
                 <span>Generated: {generated_at}</span>
             </div>
         </header>
-        
+
         {f'<div class="filter-info">Grouped by presence of "<strong>{payload_key}</strong>" in request payload | 4xx errors excluded</div>' if payload_key else ''}
-        
+
         <div class="stats">
             <div class="stat-card">
                 <h3>Total Logs Processed</h3>
@@ -597,7 +597,7 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
                 <div class="value">{sum(len(v) for v in endpoint_timings.values())}</div>
             </div>
         </div>
-        
+
         <table>
             <thead>
                 <tr>
@@ -613,7 +613,7 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
                 {''.join(rows) if rows else '<tr><td colspan="6" style="text-align:center;padding:40px;">No timing data found</td></tr>'}
             </tbody>
         </table>
-        
+
         <footer>
             Report Portal Timing Analysis Tool
         </footer>
@@ -623,30 +623,30 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
     return html
 
 
-def generate_comparison_html(launch1_id: str, launch2_id: str, 
+def generate_comparison_html(launch1_id: str, launch2_id: str,
                               logs1: dict, logs2: dict,
                               timings1: dict, timings2: dict) -> str:
     """Generate HTML comparison report for two launches."""
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     total_logs1 = logs1.get('page', {}).get('totalElements', 0)
     total_logs2 = logs2.get('page', {}).get('totalElements', 0)
-    
+
     all_endpoints = sorted(set(timings1.keys()) | set(timings2.keys()))
-    
+
     rows = []
     for endpoint in all_endpoints:
         d1 = timings1.get(endpoint, [])
         d2 = timings2.get(endpoint, [])
-        
+
         avg1 = sum(d1) / len(d1) if d1 else None
         avg2 = sum(d2) / len(d2) if d2 else None
         count1 = len(d1)
         count2 = len(d2)
-        
+
         method = endpoint.split()[0]
         method_class = method.lower()
         url = endpoint.split(' ', 1)[1]
-        
+
         # Calculate difference
         if avg1 is not None and avg2 is not None:
             diff = avg2 - avg1
@@ -663,10 +663,10 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
         else:
             diff_class = "na"
             diff_text = "N/A"
-        
+
         avg1_str = f"{avg1:.3f}s" if avg1 is not None else "-"
         avg2_str = f"{avg2:.3f}s" if avg2 is not None else "-"
-        
+
         rows.append(f"""
             <tr>
                 <td><span class="method {method_class}">{method}</span></td>
@@ -678,7 +678,7 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
                 <td class="number diff {diff_class}">{diff_text}</td>
             </tr>
         """)
-    
+
     html = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -802,7 +802,7 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
                 <span>Generated: {generated_at}</span>
             </div>
         </header>
-        
+
         <div class="stats">
             <div class="stat-card">
                 <h3>Launch 1 Logs</h3>
@@ -819,12 +819,12 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
                 <div class="value">{len(all_endpoints)}</div>
             </div>
         </div>
-        
+
         <div class="legend">
             <div class="legend-item"><span class="legend-dot better"></span> Faster in Launch 2</div>
             <div class="legend-item"><span class="legend-dot worse"></span> Slower in Launch 2</div>
         </div>
-        
+
         <table>
             <thead>
                 <tr>
@@ -841,7 +841,7 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
                 {''.join(rows) if rows else '<tr><td colspan="7" style="text-align:center;padding:40px;">No timing data found</td></tr>'}
             </tbody>
         </table>
-        
+
         <footer>
             Report Portal Timing Comparison Tool
         </footer>
@@ -857,35 +857,35 @@ def print_comparison(launch1_id: str, launch2_id: str,
     """Print comparison report to console."""
     total1 = logs1.get('page', {}).get('totalElements', 0)
     total2 = logs2.get('page', {}).get('totalElements', 0)
-    
+
     print(f'Launch 1 ({launch1_id}): {total1} logs')
     print(f'Launch 2 ({launch2_id}): {total2} logs\n')
-    
+
     print('=' * 100)
     print('TIMING COMPARISON')
     print('=' * 100)
     print()
-    
+
     all_endpoints = sorted(set(timings1.keys()) | set(timings2.keys()))
-    
+
     for endpoint in all_endpoints:
         d1 = timings1.get(endpoint, [])
         d2 = timings2.get(endpoint, [])
-        
+
         avg1 = sum(d1) / len(d1) if d1 else None
         avg2 = sum(d2) / len(d2) if d2 else None
-        
+
         print(f'Endpoint: {endpoint}')
         print(f'  Launch 1: {f"{avg1:.3f}s" if avg1 else "N/A"} ({len(d1)} calls)')
         print(f'  Launch 2: {f"{avg2:.3f}s" if avg2 else "N/A"} ({len(d2)} calls)')
-        
+
         if avg1 and avg2:
             diff = avg2 - avg1
             diff_pct = (diff / avg1 * 100) if avg1 > 0 else 0
             indicator = "SLOWER" if diff > 0 else "FASTER" if diff < 0 else "SAME"
             print(f'  Diff: {diff:+.3f}s ({diff_pct:+.1f}%) - {indicator}')
         print()
-    
+
     print('=' * 100)
     print(f'Total endpoints compared: {len(all_endpoints)}')
     print('=' * 100)
@@ -895,7 +895,7 @@ def print_report(launch_id: str, logs_data: dict, endpoint_timings: dict, payloa
     """Print the timing analysis report to console."""
     total_logs = logs_data.get('page', {}).get('totalElements', 0)
     print(f'Processing {total_logs} logs...\n')
-    
+
     print('=' * 80)
     print('ENDPOINT RESPONSE TIME ANALYSIS')
     print(f'Launch ID: {launch_id}')
@@ -904,25 +904,25 @@ def print_report(launch_id: str, logs_data: dict, endpoint_timings: dict, payloa
         print('Filter: 4xx errors excluded')
     print('=' * 80)
     print()
-    
+
     if not endpoint_timings:
         print('No timing data found in logs.')
         return
-    
+
     for endpoint in sorted(endpoint_timings.keys()):
         durations = endpoint_timings[endpoint]
         avg_duration = sum(durations) / len(durations)
         min_duration = min(durations)
         max_duration = max(durations)
         count = len(durations)
-        
+
         print(f'Endpoint: {endpoint}')
         print(f'  Count: {count}')
         print(f'  Average: {avg_duration:.3f}s')
         print(f'  Min: {min_duration:.3f}s')
         print(f'  Max: {max_duration:.3f}s')
         print()
-    
+
     print('=' * 80)
     print(f'Total unique endpoints: {len(endpoint_timings)}')
     print('=' * 80)
@@ -931,22 +931,22 @@ def print_report(launch_id: str, logs_data: dict, endpoint_timings: dict, payloa
 def print_multi_comparison(launch_labels: list, logs_list: list, timings_list: list):
     """Print multi-launch comparison report to console."""
     n = len(launch_labels)
-    
+
     for label, logs in zip(launch_labels, logs_list):
         total = logs.get('page', {}).get('totalElements', 0)
         print(f'{label}: {total} logs')
     print()
-    
+
     print('=' * 100)
     print(f'TIMING COMPARISON ({n} LAUNCHES) - Sorted oldest to newest')
     print('=' * 100)
     print()
-    
+
     all_endpoints = set()
     for timings in timings_list:
         all_endpoints.update(timings.keys())
     all_endpoints = sorted(all_endpoints)
-    
+
     for endpoint in all_endpoints:
         print(f'Endpoint: {endpoint}')
         for label, timings in zip(launch_labels, timings_list):
@@ -959,7 +959,7 @@ def print_multi_comparison(launch_labels: list, logs_list: list, timings_list: l
             else:
                 print(f'  {label}: N/A')
         print()
-    
+
     print('=' * 100)
     print(f'Total endpoints compared: {len(all_endpoints)}')
     print('=' * 100)
@@ -969,13 +969,13 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
     """Generate HTML comparison report for multiple launches (2-4)."""
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     n = len(launch_labels)
-    
+
     # Collect all endpoints
     all_endpoints = set()
     for timings in timings_list:
         all_endpoints.update(timings.keys())
     all_endpoints = sorted(all_endpoints)
-    
+
     # Calculate stats for each launch
     launch_stats = []
     for i, (label, logs, timings) in enumerate(zip(launch_labels, logs_list, timings_list)):
@@ -988,7 +988,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             'total_requests': total_requests,
             'num': i + 1
         })
-    
+
     # Build endpoint rows - card-based layout for each endpoint
     endpoint_cards = []
     endpoint_idx = 0
@@ -996,7 +996,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         method = endpoint.split()[0]
         method_class = method.lower()
         url = endpoint.split(' ', 1)[1] if ' ' in endpoint else endpoint
-        
+
         # Get timing data for each launch
         launch_data = []
         avgs = []
@@ -1016,10 +1016,10 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             else:
                 avgs.append(None)
                 launch_data.append({'num': i + 1, 'label': label, 'avg': None, 'count': 0})
-        
+
         # Calculate baseline (first launch with data) for comparison
         baseline_avg = next((a for a in avgs if a is not None), None)
-        
+
         timing_blocks = []
         for i, ld in enumerate(launch_data):
             timing_id = f"timing-{endpoint_idx}-{i}"
@@ -1038,7 +1038,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     else:
                         diff_class = "same"
                         diff_text = "0%"
-                
+
                 timing_blocks.append(f'''
                     <div class="launch-timing" id="{timing_id}">
                         <div class="launch-label">{ld['label']}</div>
@@ -1058,7 +1058,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         <div class="timing-value" id="{timing_id}-avg">N/A</div>
                     </div>
                 ''')
-        
+
         # Build payload breakdown section if detailed data is available
         payload_details_html = ""
         if detailed_timings_list:
@@ -1067,32 +1067,32 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             for detailed in detailed_timings_list:
                 if endpoint in detailed:
                     all_payloads.update(detailed[endpoint]['by_payload'].keys())
-            
+
             if all_payloads:
                 payload_rows = []
                 payload_row_idx = 0
                 for payload_str in sorted(all_payloads):
                     # Truncate long payloads for display
                     display_payload = payload_str[:100] + '...' if len(payload_str) > 100 else payload_str
-                    
+
                     # Prettify JSON for full view
                     try:
                         payload_obj = json.loads(payload_str)
                         full_payload = json.dumps(payload_obj, indent=2, sort_keys=True)
                     except Exception:
                         full_payload = payload_str
-                    
+
                     # Escape for HTML
                     full_payload_escaped = full_payload.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
                     display_payload_escaped = display_payload.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-                    
+
                     payload_timing_blocks = []
                     payload_avgs = []
                     for i, (label, detailed) in enumerate(zip(launch_labels, detailed_timings_list)):
                         durations = []
                         if endpoint in detailed:
                             durations = detailed[endpoint]['by_payload'].get(payload_str, [])
-                        
+
                         if durations:
                             avg = sum(durations) / len(durations)
                             payload_avgs.append(avg)
@@ -1115,7 +1115,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                                     <div class="payload-value">N/A</div>
                                 </div>
                             ''')
-                    
+
                     payload_id = f"payload-{endpoint_idx}-{payload_row_idx}"
                     payload_rows.append(f'''
                         <div class="payload-row">
@@ -1130,7 +1130,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         </div>
                     ''')
                     payload_row_idx += 1
-                
+
                 payload_details_html = f'''
                     <div class="payload-details" id="details-{endpoint_idx}" onclick="event.stopPropagation();">
                         <div class="payload-section-header">
@@ -1144,7 +1144,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         {''.join(payload_rows)}
                     </div>
                 '''
-        
+
         endpoint_cards.append(f'''
             <div class="endpoint-card" onclick="toggleDetails({endpoint_idx})">
                 <div class="endpoint-header">
@@ -1159,13 +1159,13 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             </div>
         ''')
         endpoint_idx += 1
-    
+
     # Build data structure for JavaScript filtering
     js_data = {
         'labels': launch_labels,
         'endpoints': {}
     }
-    
+
     if detailed_timings_list:
         for ep_idx, endpoint in enumerate(all_endpoints):
             js_data['endpoints'][endpoint] = {
@@ -1178,9 +1178,9 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         if payload_str not in js_data['endpoints'][endpoint]['by_payload']:
                             js_data['endpoints'][endpoint]['by_payload'][payload_str] = {}
                         js_data['endpoints'][endpoint]['by_payload'][payload_str][i] = durations
-    
+
     js_data_json = json.dumps(js_data)
-    
+
     # Build launch info cards
     launch_info_cards = []
     for stat in launch_stats:
@@ -1190,7 +1190,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                 <div class="launch-stats">{stat['total_logs']} logs / {stat['total_requests']} requests</div>
             </div>
         ''')
-    
+
     html = f'''<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1217,7 +1217,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             margin-bottom: 8px;
         }}
         .meta {{ color: #888; font-size: 0.9rem; }}
-        
+
         .search-container {{
             margin-bottom: 20px;
             display: flex;
@@ -1276,7 +1276,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         .filter-status.visible {{
             display: block;
         }}
-        
+
         .loader-overlay {{
             position: fixed;
             top: 0;
@@ -1311,7 +1311,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         @keyframes spin {{
             to {{ transform: rotate(360deg); }}
         }}
-        
+
         .launches-row {{
             display: flex;
             gap: 15px;
@@ -1341,7 +1341,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             text-overflow: ellipsis;
         }}
         .launch-stats {{ font-size: 0.8rem; color: #666; }}
-        
+
         .legend {{
             display: flex;
             gap: 25px;
@@ -1355,7 +1355,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         .legend-dot.better {{ background: #4caf50; }}
         .legend-dot.worse {{ background: #f44336; }}
         .legend-note {{ color: #888; font-style: italic; }}
-        
+
         .endpoint-card {{
             background: rgba(255, 255, 255, 0.03);
             border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1396,7 +1396,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             color: #aaa;
             word-break: break-all;
         }}
-        
+
         .timings-grid {{
             display: grid;
             grid-template-columns: repeat({n}, 1fr);
@@ -1446,7 +1446,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         .timing-diff.better {{ color: #4caf50; background: rgba(76, 175, 80, 0.15); }}
         .timing-diff.worse {{ color: #f44336; background: rgba(244, 67, 54, 0.15); }}
         .timing-diff.same {{ color: #888; }}
-        
+
         .expand-icon {{
             margin-left: auto;
             color: #666;
@@ -1456,7 +1456,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         .expand-icon.expanded {{
             transform: rotate(180deg);
         }}
-        
+
         .payload-details {{
             display: none;
             background: rgba(0, 0, 0, 0.15);
@@ -1609,14 +1609,14 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             font-size: 0.65rem;
             color: #666;
         }}
-        
+
         footer {{
             text-align: center;
             margin-top: 30px;
             color: #666;
             font-size: 0.85rem;
         }}
-        
+
         .summary {{
             background: rgba(255, 255, 255, 0.03);
             border-radius: 10px;
@@ -1634,74 +1634,74 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             <div class="loader-text">Filtering data...</div>
         </div>
     </div>
-    
+
     <div class="container">
         <header>
             <h1>Timing Comparison</h1>
             <div class="meta">{n} Launches | Generated: {generated_at}</div>
         </header>
-        
+
         <div class="search-container">
             <input type="text" class="search-input" id="searchInput" placeholder="Filter by payload content (press Enter to apply)">
             <button class="clear-filter" id="clearFilter" onclick="clearFilter()">Clear Filter</button>
             <span class="search-hint">Press Enter to filter</span>
         </div>
-        
+
         <div class="filter-status" id="filterStatus"></div>
-        
+
         <div class="launches-row">
             {''.join(launch_info_cards)}
         </div>
-        
+
         <div class="legend">
             <div class="legend-item"><span class="legend-dot better"></span> Faster than oldest</div>
             <div class="legend-item"><span class="legend-dot worse"></span> Slower than L1</div>
             <div class="legend-note">(Comparison baseline: Launch 1)</div>
         </div>
-        
+
         <div class="summary">
             Comparing {len(all_endpoints)} unique endpoints across {n} launches
         </div>
-        
+
         {''.join(endpoint_cards) if endpoint_cards else '<div class="endpoint-card"><div class="endpoint-header">No timing data found</div></div>'}
-        
+
         <footer>
             Report Portal Timing Comparison Tool
         </footer>
     </div>
-    
+
     <script>
         const reportData = {js_data_json};
         let currentFilter = '';
-        
+
         function toggleDetails(idx) {{
             const details = document.getElementById('details-' + idx);
             const icon = document.getElementById('icon-' + idx);
-            
+
             if (details) {{
                 details.classList.toggle('expanded');
                 icon.classList.toggle('expanded');
             }}
         }}
-        
+
         function togglePayload(payloadId) {{
             const full = document.getElementById('full-' + payloadId);
             const preview = document.getElementById('preview-' + payloadId);
             const icon = document.getElementById('picon-' + payloadId);
-            
+
             if (full) {{
                 full.classList.toggle('expanded');
                 icon.classList.toggle('expanded');
             }}
         }}
-        
+
         function toggleAllPayloads(endpointIdx, expand) {{
             const details = document.getElementById('details-' + endpointIdx);
             if (!details) return;
-            
+
             const payloadFulls = details.querySelectorAll('.payload-full');
             const payloadIcons = details.querySelectorAll('.payload-expand-icon');
-            
+
             payloadFulls.forEach(el => {{
                 if (expand) {{
                     el.classList.add('expanded');
@@ -1709,7 +1709,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     el.classList.remove('expanded');
                 }}
             }});
-            
+
             payloadIcons.forEach(el => {{
                 if (expand) {{
                     el.classList.add('expanded');
@@ -1718,38 +1718,38 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                 }}
             }});
         }}
-        
+
         function showLoader() {{
             document.getElementById('loaderOverlay').classList.add('visible');
         }}
-        
+
         function hideLoader() {{
             document.getElementById('loaderOverlay').classList.remove('visible');
         }}
-        
+
         function applyFilter(filterText) {{
             showLoader();
             // Normalize filter: remove spaces around colons and commas for JSON matching
             currentFilter = filterText.toLowerCase().trim();
             const normalizedFilter = currentFilter.replace(/\\s*:\\s*/g, ':').replace(/\\s*,\\s*/g, ',');
-            
+
             setTimeout(() => {{
                 const numLaunches = reportData.labels.length;
                 let totalMatched = 0;
-                
+
                 for (const [endpoint, data] of Object.entries(reportData.endpoints)) {{
                     const epIdx = data.idx;
                     const launchDurations = {{}};
-                    
+
                     for (let i = 0; i < numLaunches; i++) {{
                         launchDurations[i] = [];
                     }}
-                    
+
                     for (const [payload, launchData] of Object.entries(data.by_payload)) {{
                         // Try both original and normalized filter
                         const payloadLower = payload.toLowerCase();
-                        const matches = currentFilter === '' || 
-                            payloadLower.includes(currentFilter) || 
+                        const matches = currentFilter === '' ||
+                            payloadLower.includes(currentFilter) ||
                             payloadLower.includes(normalizedFilter);
                         if (matches) {{
                             for (const [launchIdx, durations] of Object.entries(launchData)) {{
@@ -1758,7 +1758,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                             }}
                         }}
                     }}
-                    
+
                     // Calculate baseline for diff
                     let baselineAvg = null;
                     for (let i = 0; i < numLaunches; i++) {{
@@ -1767,29 +1767,29 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                             break;
                         }}
                     }}
-                    
+
                     // Update each launch's timing display
                     for (let i = 0; i < numLaunches; i++) {{
                         const timingId = `timing-${{epIdx}}-${{i}}`;
                         const durations = launchDurations[i];
-                        
+
                         const avgEl = document.getElementById(`${{timingId}}-avg`);
                         const minEl = document.getElementById(`${{timingId}}-min`);
                         const maxEl = document.getElementById(`${{timingId}}-max`);
                         const countEl = document.getElementById(`${{timingId}}-count`);
                         const diffEl = document.getElementById(`${{timingId}}-diff`);
                         const containerEl = document.getElementById(timingId);
-                        
+
                         if (durations.length > 0) {{
                             const avg = durations.reduce((a, b) => a + b, 0) / durations.length;
                             const min = Math.min(...durations);
                             const max = Math.max(...durations);
-                            
+
                             if (avgEl) avgEl.textContent = avg.toFixed(3) + 's';
                             if (minEl) minEl.textContent = 'min: ' + min.toFixed(3) + 's';
                             if (maxEl) maxEl.textContent = 'max: ' + max.toFixed(3) + 's';
                             if (countEl) countEl.textContent = durations.length + ' calls';
-                            
+
                             if (diffEl && baselineAvg && i > 0) {{
                                 const diff = avg - baselineAvg;
                                 const diffPct = (diff / baselineAvg * 100);
@@ -1807,7 +1807,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                             }} else if (diffEl && i === 0) {{
                                 diffEl.textContent = '';
                             }}
-                            
+
                             if (containerEl) {{
                                 containerEl.classList.remove('na');
                             }}
@@ -1823,11 +1823,11 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         }}
                     }}
                 }}
-                
+
                 // Update filter status
                 const filterStatus = document.getElementById('filterStatus');
                 const clearBtn = document.getElementById('clearFilter');
-                
+
                 if (currentFilter !== '') {{
                     filterStatus.textContent = `Filtered by "${{currentFilter}}" - ${{totalMatched}} matching requests`;
                     filterStatus.classList.add('visible');
@@ -1836,16 +1836,16 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     filterStatus.classList.remove('visible');
                     clearBtn.classList.remove('visible');
                 }}
-                
+
                 hideLoader();
             }}, 50);
         }}
-        
+
         function clearFilter() {{
             document.getElementById('searchInput').value = '';
             applyFilter('');
         }}
-        
+
         document.getElementById('searchInput').addEventListener('keypress', function(e) {{
             if (e.key === 'Enter') {{
                 applyFilter(this.value);
@@ -1859,20 +1859,20 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
 
 def serve_html(html_content: str):
     """Serve HTML content on HTTP server."""
-    
+
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200)
             self.send_header('Content-type', 'text/html')
             self.end_headers()
             self.wfile.write(html_content.encode())
-        
+
         def log_message(self, format, *args):
             pass
-    
+
     class ReuseAddrTCPServer(socketserver.TCPServer):
         allow_reuse_address = True
-    
+
     with ReuseAddrTCPServer(("", PORT), Handler) as httpd:
         print(f"\n{'='*60}")
         print(f"  HTML Report available at: http://localhost:{PORT}")
@@ -1894,24 +1894,24 @@ Examples:
         """
     )
     parser.add_argument('urls', help='Report Portal URL(s) - comma-separated for comparison (max 4)')
-    parser.add_argument('--key', '-k', dest='payload_key', 
+    parser.add_argument('--key', '-k', dest='payload_key',
                         help='Group by presence of this key in request payload (also filters 4xx errors)')
-    
+
     args = parser.parse_args()
-    
+
     # Parse comma-separated URLs
     urls = [u.strip() for u in args.urls.split(',') if u.strip()]
-    
+
     if len(urls) > 4:
         parser.error("Maximum 4 URLs supported")
-    
+
     if not TOKEN:
         print("Error: RP_TOKEN environment variable is required", file=sys.stderr)
         print("  export RP_TOKEN='your_token_here'", file=sys.stderr)
         sys.exit(1)
-    
+
     payload_key = args.payload_key
-    
+
     try:
         if len(urls) == 1:
             # Single launch analysis
@@ -1921,16 +1921,16 @@ Examples:
             launch_info = resolve_launch_id(launch_id)
             numeric_id = launch_info['numeric_id']
             print(f"Fetching logs for launch ID: {numeric_id}...")
-            
+
             logs_data = fetch_logs(numeric_id, with_responses=bool(payload_key))
             endpoint_timings = analyze_timings(logs_data, payload_key=payload_key)
-            
+
             if payload_key:
                 print(f"  Grouping by presence of '{payload_key}' in payload")
                 print("  Filtering out 4xx error responses")
-            
+
             print_report(display_id, logs_data, endpoint_timings, payload_key=payload_key)
-            
+
             html = generate_html(display_id, logs_data, endpoint_timings, payload_key=payload_key)
             serve_html(html)
         else:
@@ -1948,41 +1948,41 @@ Examples:
                     'start_time': launch_info['start_time'],
                     'start_time_str': launch_info['start_time_str']
                 })
-            
+
             # Sort by start_time (oldest first, left to right)
             launches.sort(key=lambda x: x['start_time'])
-            
+
             print("\nLaunches sorted by date (oldest to newest):")
             for launch in launches:
                 print(f"  {launch['start_time_str']} - ID: {launch['numeric_id']}")
             print()
-            
+
             # Fetch logs for each sorted launch
             launch_labels = []
             logs_list = []
             timings_list = []
             detailed_timings_list = []
-            
+
             for launch in launches:
                 launch_labels.append(launch['start_time_str'])
                 print(f"Fetching logs for {launch['start_time_str']} (ID: {launch['numeric_id']})...")
                 logs = fetch_logs(launch['numeric_id'], with_responses=bool(payload_key))
                 timings = analyze_timings(logs, payload_key=payload_key)
                 detailed = analyze_timings_detailed(logs)
-                
+
                 logs_list.append(logs)
                 timings_list.append(timings)
                 detailed_timings_list.append(detailed)
-            
+
             if payload_key:
                 print(f"  Grouping by presence of '{payload_key}' in payload")
                 print("  Filtering out 4xx error responses")
-            
+
             print_multi_comparison(launch_labels, logs_list, timings_list)
-            
+
             html = generate_multi_comparison_html(launch_labels, logs_list, timings_list, detailed_timings_list)
             serve_html(html)
-        
+
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
