@@ -72,12 +72,12 @@ SPRINT_DAYS   = 14
 _LA_TZ        = ZoneInfo("America/Los_Angeles")
 
 
-def sprint_window_for(d: date) -> tuple[date, date]:
+def sprint_window_for(day: date) -> tuple[date, date]:
     """Return ``(start, end)`` for the 14-day sprint containing ``d``.
     ``start`` is inclusive, ``end`` is the start of the NEXT sprint (exclusive)
     so the display "May 27 - Jun 10" matches the user-stated cadence (Jun 10
     is when the next sprint begins)."""
-    idx = (d - SPRINT_ANCHOR).days // SPRINT_DAYS
+    idx = (day - SPRINT_ANCHOR).days // SPRINT_DAYS
     start = SPRINT_ANCHOR + timedelta(days=idx * SPRINT_DAYS)
     end   = start + timedelta(days=SPRINT_DAYS)
     return start, end
@@ -434,7 +434,7 @@ def _pipelines_lock():
     return _PIPELINES_LOCK
 
 
-_DOCKER_HOST: str | None = None  # lazily resolved working socket
+_DOCKER_HOST: str | None = None
 
 
 def _docker_host() -> str | None:
@@ -653,8 +653,8 @@ def _select_random_20(rel_paths: list, seed: int) -> tuple:
     includes, log = [], []
     for ap in _iter_feature_files(rel_paths):
         try:
-            with open(ap, encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
+            with open(ap, encoding="utf-8", errors="replace") as source_file:
+                lines = source_file.readlines()
         except OSError:
             continue
         # Scenario start lines (Scenario: / Scenario Outline:). Line numbers 1-based.
@@ -986,7 +986,7 @@ def _scan_feature_file(path: str):
     in_examples = False
     ex_header_seen = False
 
-    def _close():
+    def _close() -> None:
         if cur is not None:
             blocks.append(cur)
 
@@ -1292,7 +1292,7 @@ def _run_pipeline(pipeline_id: str) -> None:
         # close our read end so the loop below unblocks.
         container_name = f"dokimos-{pipeline_id}"
         timed_out = {"flag": False}
-        def _on_timeout():
+        def _on_timeout() -> None:
             timed_out["flag"] = True
             try:
                 subprocess.run(_docker_run_argv("kill", container_name),
@@ -1598,7 +1598,7 @@ def _ensure_pipeline_scheduler() -> None:
     _SCHEDULER_STARTED = True
     import threading
 
-    def loop():
+    def loop() -> None:
         import time as _time
         while True:
             try:
@@ -1618,8 +1618,8 @@ def _load_pipelines() -> list:
     if not os.path.isfile(PIPELINES_FILE):
         return []
     try:
-        with open(PIPELINES_FILE, encoding="utf-8") as f:
-            data = json.load(f)
+        with open(PIPELINES_FILE, encoding="utf-8") as pipelines_file:
+            data = json.load(pipelines_file)
         return data if isinstance(data, list) else []
     except (OSError, ValueError) as exc:
         bak = PIPELINES_FILE + ".bak"
@@ -1637,8 +1637,8 @@ def _load_pipelines() -> list:
             print(f"WARN: pipelines.json unreadable ({exc})", file=sys.stderr)
         if os.path.isfile(bak):
             try:
-                with open(bak, encoding="utf-8") as f:
-                    data = json.load(f)
+                with open(bak, encoding="utf-8") as pipelines_file:
+                    data = json.load(pipelines_file)
                 if isinstance(data, list):
                     print(
                         f"WARN: restored {len(data)} pipeline(s) from {bak}",
@@ -1690,8 +1690,8 @@ def _load_groups() -> dict:
     if not os.path.isfile(GROUPS_FILE):
         return {}
     try:
-        with open(GROUPS_FILE, encoding="utf-8") as f:
-            data = json.load(f)
+        with open(GROUPS_FILE, encoding="utf-8") as groups_file:
+            data = json.load(groups_file)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -2040,8 +2040,8 @@ def _discover_environments() -> list:
     found: set = set()
     pat = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", re.MULTILINE)
     try:
-        with open(envrc_path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+        with open(envrc_path, encoding="utf-8", errors="replace") as envrc_file:
+            text = envrc_file.read()
     except OSError:
         return ["prod"]
     for m in pat.finditer(text):
@@ -2712,8 +2712,8 @@ def _parse_envrc(path: str) -> dict:
     out = {}
     pat = _re.compile(r"^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
+        with open(path, encoding="utf-8", errors="replace") as source_file:
+            for line in source_file:
                 if line.lstrip().startswith("#"):
                     continue
                 m = pat.match(line)
@@ -2888,30 +2888,30 @@ def dbx_client(env: str):
 def _dbx_check_auth(env: str) -> dict:
     """Return {authorized, user, error} for the env's profile."""
     try:
-        me = dbx_client(env).current_user.me()
-        return {"authorized": True, "user": getattr(me, "user_name", None), "error": None}
+        current_user = dbx_client(env).current_user.me()
+        return {"authorized": True, "user": getattr(current_user, "user_name", None), "error": None}
     except Exception as exc:
         return {"authorized": False, "user": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def dbx_list_jobs(env: str, q: str = "") -> list:
+def dbx_list_jobs(env: str, name_query: str = "") -> list:
     """List the workspace's jobs as [{job_id, name}], newest-name-sorted, cached 60s.
     Optional case-insensitive substring filter on the name."""
     import time
     now = time.time()
     cached = _dbx_jobs_cache.get(env)
     if not cached or now - cached[0] > 60:
-        w = dbx_client(env)
+        client = dbx_client(env)
         jobs = []
-        for j in w.jobs.list(limit=100):
+        for j in client.jobs.list(limit=100):
             name = (j.settings.name if j.settings else None) or str(j.job_id)
             jobs.append({"job_id": str(j.job_id), "name": name})
         jobs.sort(key=lambda x: x["name"].lower())
         _dbx_jobs_cache[env] = (now, jobs)
         cached = _dbx_jobs_cache[env]
     items = cached[1]
-    if q:
-        ql = q.lower()
+    if name_query:
+        ql = name_query.lower()
         items = [j for j in items if ql in j["name"].lower()]
     return items
 
@@ -2930,8 +2930,8 @@ def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, q: str = "") -> li
     import itertools
     now_ms = int(datetime.now().timestamp() * 1000)
     min_end_ms = start_ms + _DBX_RUN_MATCH_SLACK_MS   # run must finish >=20min after test start
-    w = dbx_client(env)
-    gen = w.jobs.list_runs(start_time_from=max(0, start_ms - _DBX_WINDOW_LOOKBACK_MS),
+    client = dbx_client(env)
+    gen = client.jobs.list_runs(start_time_from=max(0, start_ms - _DBX_WINDOW_LOOKBACK_MS),
                            start_time_to=end_ms, expand_tasks=False)
     best = {}  # job_id -> (overlap_ms, run_dict)
     for r in itertools.islice(gen, _DBX_WINDOW_SCAN_CAP):
@@ -2949,13 +2949,13 @@ def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, q: str = "") -> li
                     "life": (r.state.life_cycle_state.value if r.state and r.state.life_cycle_state else None),
                     "result": (r.state.result_state.value if r.state and r.state.result_state else None),
                 })
-    namecache = {j["job_id"]: j["name"] for j in dbx_list_jobs(env)}
+    namecache = {job["job_id"]: job["name"] for job in dbx_list_jobs(env)}
     out = []
     for jid, (ov, run) in best.items():
         name = namecache.get(str(jid))
         if not name:
             try:
-                name = (w.jobs.get(job_id=jid).settings.name) or str(jid)
+                name = (client.jobs.get(job_id=jid).settings.name) or str(jid)
             except Exception:
                 name = str(jid)
         out.append({
@@ -2987,21 +2987,21 @@ def _iso_to_epoch_ms(iso: str | None) -> int | None:
         return None
 
 
-def epoch_ms_to_iso(ms: int | None) -> str | None:
+def epoch_ms_to_iso(epoch_ms: int | None) -> str | None:
     """Epoch-ms -> ISO-8601 UTC ('...Z'); the UI re-casts to the browser tz."""
-    if not ms:
+    if not epoch_ms:
         return None
     try:
-        return datetime.utcfromtimestamp(ms / 1000).replace(microsecond=0).isoformat() + "Z"
+        return datetime.utcfromtimestamp(epoch_ms / 1000).replace(microsecond=0).isoformat() + "Z"
     except Exception:
         return None
 
 
 def _dbx_recent_runs(env: str, job_id: int, limit: int = 25) -> list:
     """Normalized recent runs for a job: [{run_id, start_ms, end_ms, life, result}]."""
-    w = dbx_client(env)
+    client = dbx_client(env)
     out = []
-    for r in w.jobs.list_runs(job_id=job_id, limit=limit, expand_tasks=False):
+    for r in client.jobs.list_runs(job_id=job_id, limit=limit, expand_tasks=False):
         out.append({
             "run_id": r.run_id,
             "start_ms": r.start_time or None,
@@ -3071,7 +3071,7 @@ def _dbx_log_dest(conf) -> str | None:
     return None
 
 
-def dbx_run_targets(w, run_id: int) -> list:
+def dbx_run_targets(client, run_id: int) -> list:
     """Distinct (cluster_id, driver_dir) pairs for a run's task-clusters whose
     driver logs are retrievable from DBFS/Volumes.
 
@@ -3083,7 +3083,7 @@ def dbx_run_targets(w, run_id: int) -> list:
     PROBE known delivery bases (<base>/<cid>/driver) and keep any that actually
     contain files -- so delivered logs are found even when no config is reported
     anywhere."""
-    rd = w.jobs.get_run(run_id=run_id)
+    rd = client.jobs.get_run(run_id=run_id)
 
     # Log destinations declared by the run's job_clusters (by key).
     jc_dest = {}
@@ -3111,7 +3111,7 @@ def dbx_run_targets(w, run_id: int) -> list:
         # 2) the live cluster record (works for all-purpose / recent clusters)
         if not dest:
             try:
-                dest = _dbx_log_dest(w.clusters.get(cluster_id=cid).cluster_log_conf)
+                dest = _dbx_log_dest(client.clusters.get(cluster_id=cid).cluster_log_conf)
             except Exception:
                 dest = None
 
@@ -3124,7 +3124,7 @@ def dbx_run_targets(w, run_id: int) -> list:
         for b in bases:
             ddir = b.rstrip("/") + f"/{cid}/driver"
             try:
-                if any(not e.is_dir for e in w.dbfs.list(ddir)):
+                if any(not e.is_dir for e in client.dbfs.list(ddir)):
                     targets.append((cid, ddir))
                     break
             except Exception:
@@ -3144,8 +3144,8 @@ def dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    w = dbx_client(env)
-    targets = dbx_run_targets(w, run_id)
+    client = dbx_client(env)
+    targets = dbx_run_targets(client, run_id)
     multi = len(targets) > 1
 
     # 1) Enumerate candidate files (parallel list across clusters) with sizes.
@@ -3153,7 +3153,7 @@ def dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
         cid, ddir = t
         try:
             return [(cid, e.path, int(e.file_size or 0))
-                    for e in w.dbfs.list(ddir)
+                    for e in client.dbfs.list(ddir)
                     if not e.is_dir and _os.path.basename(e.path).startswith(_DBX_LOG_PREFIXES)]
         except Exception:
             return []
@@ -3186,7 +3186,7 @@ def dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
         base = _os.path.basename(path)
         out_name = f"{cid}__{base}" if multi else base
         try:
-            raw = _dbfs_read_file(w, path, cap)
+            raw = _dbfs_read_file(client, path, cap)
         except Exception:
             raw = None
         with lock:
@@ -3251,19 +3251,19 @@ def _run_dbx_download(token: str) -> None:
         def _prog(p):
             with _dbx_dl_lock():
                 rec["progress"] = p
-        res = dbx_download_run_logs(rec["env"], rec["run_id"], progress=_prog)
+        download = dbx_download_run_logs(rec["env"], rec["run_id"], progress=_prog)
         with _dbx_dl_lock():
-            rec.update({"dir": res["dir"], "files": res["files"],
-                        "total_bytes": res["total_bytes"], "clusters": res["clusters"],
-                        "dropped": res.get("dropped", 0),
-                        "status": "done" if res["dir"] else "empty"})
+            rec.update({"dir": download["dir"], "files": download["files"],
+                        "total_bytes": download["total_bytes"], "clusters": download["clusters"],
+                        "dropped": download.get("dropped", 0),
+                        "status": "done" if download["dir"] else "empty"})
         # Attach to a group's report inputs so the existing generate flow uses them.
-        if rec.get("group_id") and res["dir"]:
+        if rec.get("group_id") and download["dir"]:
             with _pipelines_lock():
                 groups = _load_groups()
                 g = groups.get(rec["group_id"])
                 if g is not None:
-                    g["report_dbx_dir"] = res["dir"]
+                    g["report_dbx_dir"] = download["dir"]
                     g["report_dbx_temp"] = True
                     _save_groups(groups)
     except Exception as exc:
@@ -7331,9 +7331,9 @@ if BASE_PATH:
 class _SpaHandler(http.server.BaseHTTPRequestHandler):
     server_version = "DokimosPerformance/1.0"
 
-    def log_message(self, format, *args):
+    def log_message(self, format, *format_args):
         if os.environ.get("RP_PERF_REPORT_VERBOSE") == "1":
-            super().log_message(format, *args)
+            super().log_message(format, *format_args)
 
     # ---- send helpers ----
     def _send(self, status, content_type, body, *,
@@ -7360,7 +7360,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(500, {"error": msg})
 
     # ---- GET ----
-    def do_GET(self):
+    def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
         path = _strip_base(path)
 
@@ -7540,7 +7540,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         self._send(200, ctype, body, cache_control="public, max-age=86400")
 
     # ---- POST ----
-    def do_POST(self):
+    def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
         path = _strip_base(path)
         if path == "/api/generate":
@@ -7594,7 +7594,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError) as e:
             return None, f"invalid JSON body: {e}"
 
-    def _handle_tests_tree(self):
+    def _handle_tests_tree(self) -> None:
         if not TESTS_DIR or not os.path.isdir(TESTS_DIR):
             # Deliberately minimal: do NOT leak the configured path, the
             # candidate paths the SPA searched, or env-var hints to the
@@ -7609,7 +7609,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, {"root": os.path.basename(TESTS_DIR.rstrip("/")) or "tests",
                               "tree": tree})
 
-    def _handle_tests_file(self):
+    def _handle_tests_file(self) -> None:
         # Parse ?path=... from the query string.
         from urllib.parse import parse_qs, urlsplit
         qs = parse_qs(urlsplit(self.path).query)
@@ -7630,15 +7630,15 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
                                    "path": rel, "size": size})
             return
         try:
-            with open(abs_path, encoding="utf-8", errors="replace") as f:
-                content = f.read()
+            with open(abs_path, encoding="utf-8", errors="replace") as source_file:
+                content = source_file.read()
         except OSError as e:
             self._send_json(500, {"error": f"read failed: {e}"})
             return
         self._send_json(200, {"path": rel, "size": size, "content": content,
                               "suffix": suffix.lstrip(".")})
 
-    def _handle_pipeline_create(self):
+    def _handle_pipeline_create(self) -> None:
         payload, err = self._read_json_body()
         if err:
             self._bad_request(err)
@@ -7675,7 +7675,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, {"pipelines": records, "count": len(records),
                               "group_id": group_id})
 
-    def _handle_pipeline_cleanup(self):
+    def _handle_pipeline_cleanup(self) -> None:
         """Remove terminal pipelines (default: failed). Body may set
         {"statuses": ["failed", "finished"]}; running/queued are never touched."""
         payload, _err = self._read_json_body()
@@ -7953,14 +7953,14 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         qs = parse_qs(urlparse(self.path).query)
         return _dbx_env_ok((qs.get("env") or [""])[0]), qs
 
-    def _handle_dbx_auth(self):
+    def _handle_dbx_auth(self) -> None:
         env, _ = self._dbx_query_env()
         if not env:
             self._send_json(400, {"error": "env must be uat or prod"})
             return
         self._send_json(200, {"env": env, **_dbx_check_auth(env)})
 
-    def _handle_dbx_jobs(self):
+    def _handle_dbx_jobs(self) -> None:
         env, qs = self._dbx_query_env()
         if not env:
             self._send_json(400, {"error": "env must be uat or prod"})
@@ -7982,7 +7982,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(200, {"env": env, "jobs": jobs, "count": len(jobs),
                               "windowed": windowed})
 
-    def _handle_dbx_match_run(self):
+    def _handle_dbx_match_run(self) -> None:
         payload, err = self._read_json_body()
         if err:
             self._send_json(400, {"error": err})
@@ -8018,7 +8018,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             "test_window": {"start": epoch_ms_to_iso(start_ms), "end": epoch_ms_to_iso(end_ms)},
         })
 
-    def _handle_dbx_download_start(self):
+    def _handle_dbx_download_start(self) -> None:
         payload, err = self._read_json_body()
         if err:
             self._send_json(400, {"error": err})
@@ -8136,7 +8136,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
                  f"{container}; the run will be marked cancelled.")
         self._send_json(200, {"ok": True})
 
-    def _handle_generate(self):
+    def _handle_generate(self) -> None:
         payload, err = self._read_json_body()
         if err:
             self._bad_request(err)
@@ -8170,17 +8170,17 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         try:
             try:
                 entry = _run_generation(urls, payload_key=payload_key, databricks_log_dir=dbx_dir)
-            except ValueError as e:
-                self._bad_request(str(e))
+            except ValueError as error:
+                self._bad_request(str(error))
                 return
-            except urllib.error.URLError as e:
-                self._server_error(f"upstream fetch failed: {e}")
+            except urllib.error.URLError as error:
+                self._server_error(f"upstream fetch failed: {error}")
                 return
-            except RuntimeError as e:
-                self._bad_request(str(e))
+            except RuntimeError as error:
+                self._bad_request(str(error))
                 return
-            except Exception as e:
-                self._server_error(f"{type(e).__name__}: {e}")
+            except Exception as error:
+                self._server_error(f"{type(error).__name__}: {error}")
                 return
             self._send_json(200, entry)
         finally:
