@@ -31,7 +31,7 @@ def pick_run_with_logs(w, job_id):
         if br.start_time is None:
             continue
         try:
-            if spa._dbx_run_targets(w, br.run_id):
+            if spa.dbx_run_targets(w, br.run_id):
                 return {"run_id": br.run_id, "start_ms": br.start_time, "end_ms": br.end_time or None}
         except Exception:
             continue
@@ -39,8 +39,8 @@ def pick_run_with_logs(w, job_id):
 
 def main():
     os.makedirs(OUT, exist_ok=True)
-    w = spa._dbx_client(ENV)
-    jobs = [j for j in spa._dbx_list_jobs(ENV) if "ifp" in j["name"].lower()]
+    w = spa.dbx_client(ENV)
+    jobs = [j for j in spa.dbx_list_jobs(ENV) if "ifp" in j["name"].lower()]
     log(f"surveying {len(jobs)} IFP jobs in {ENV}")
     results = []
     for i, j in enumerate(jobs, 1):
@@ -55,8 +55,8 @@ def main():
                 row["status"] = "no log-bearing run (serverless / no log_conf)"
                 results.append(row); _save(results); continue
             row["run_id"] = str(r["run_id"])
-            row["run_window"] = f'{spa._epoch_ms_to_iso(r["start_ms"])} -> {spa._epoch_ms_to_iso(r.get("end_ms"))}'
-            res = spa._dbx_download_run_logs(ENV, r["run_id"])
+            row["run_window"] = f'{spa.epoch_ms_to_iso(r["start_ms"])} -> {spa.epoch_ms_to_iso(r.get("end_ms"))}'
+            res = spa.dbx_download_run_logs(ENV, r["run_id"])
             d = res.get("dir")
             if not d:
                 row["status"] = "empty download"; results.append(row); _save(results); continue

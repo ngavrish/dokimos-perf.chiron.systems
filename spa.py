@@ -42,7 +42,6 @@ import socketserver
 import sys
 import urllib.error
 from datetime import date, datetime, timedelta
-from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
 # Import works in two modes:
@@ -73,7 +72,7 @@ SPRINT_DAYS   = 14
 _LA_TZ        = ZoneInfo("America/Los_Angeles")
 
 
-def sprint_window_for(d: date) -> Tuple[date, date]:
+def sprint_window_for(d: date) -> tuple[date, date]:
     """Return ``(start, end)`` for the 14-day sprint containing ``d``.
     ``start`` is inclusive, ``end`` is the start of the NEXT sprint (exclusive)
     so the display "May 27 - Jun 10" matches the user-stated cadence (Jun 10
@@ -210,7 +209,7 @@ _TESTS_BINARY_SUFFIXES = {
 }
 
 
-def _safe_test_path(rel: str) -> Optional[str]:
+def _safe_test_path(rel: str) -> str | None:
     """Resolve a relative path against TESTS_DIR, refusing any escape via
     symlinks or `..`. Returns the absolute path if safe, else None."""
     if not TESTS_DIR or not os.path.isdir(TESTS_DIR):
@@ -435,10 +434,10 @@ def _pipelines_lock():
     return _PIPELINES_LOCK
 
 
-_DOCKER_HOST: Optional[str] = None  # lazily resolved working socket
+_DOCKER_HOST: str | None = None  # lazily resolved working socket
 
 
-def _docker_host() -> Optional[str]:
+def _docker_host() -> str | None:
     """Pick a Docker socket that actually exists on this machine.
 
     Docker Desktop's ``desktop-linux`` context often points at
@@ -1883,8 +1882,8 @@ def _now_iso() -> str:
 
 
 def _create_pipeline(cfg: dict, iteration_index: int = 1, iteration_count: int = 1,
-                     group_id: Optional[str] = None,
-                     group_name: Optional[str] = None,
+                     group_id: str | None = None,
+                     group_name: str | None = None,
                      *, persist: bool = True) -> dict:
     """Build a new pipeline record from the run config posted by the SPA,
     persist it, and return the full record. When part of a multi-iteration
@@ -2270,7 +2269,7 @@ def _localize_times_script() -> str:
     )
 
 
-def _inject_localize_script(html: str) -> Optional[str]:
+def _inject_localize_script(html: str) -> str | None:
     """Return new HTML with the localize-times script injected just before
     ``</body></html>``, or ``None`` if no change is needed.
 
@@ -2315,7 +2314,7 @@ def _current_css_version() -> int:
     return int(m.group(1)) if m else 0
 
 
-def _restyle_report_html(html: str) -> Optional[str]:
+def _restyle_report_html(html: str) -> str | None:
     """Return restyled HTML if the report's CSS is behind the current
     version, ``None`` otherwise.
 
@@ -2536,7 +2535,7 @@ def _iter_run_window(members: list) -> tuple:
     return (min(starts) if starts else None, max(ends) if ends else None)
 
 
-def _format_run_window(start_iso: Optional[str], end_iso: Optional[str]) -> Optional[str]:
+def _format_run_window(start_iso: str | None, end_iso: str | None) -> str | None:
     """Human label for a run window, e.g. ``2026-06-08 17:04 -> 17:05`` (date is
     shown once when start and end fall on the same day). ``None`` if neither bound
     is known."""
@@ -2563,7 +2562,7 @@ def _format_run_window(start_iso: Optional[str], end_iso: Optional[str]) -> Opti
     return (only.strftime('%Y-%m-%d %H:%M:%S') + _off(only)) if only else (start_iso or end_iso)
 
 
-def _inject_run_window(html: str, start_iso: Optional[str], end_iso: Optional[str]) -> str:
+def _inject_run_window(html: str, start_iso: str | None, end_iso: str | None) -> str:
     """Insert a themed 'Test run window' banner as the first child of the report's
     main ``.container`` (uniform across single/comparison/multi report templates).
     No-op if the window is empty or the anchor is absent."""
@@ -2586,8 +2585,8 @@ def _inject_run_window(html: str, start_iso: Optional[str], end_iso: Optional[st
 
 
 def _save_report(html: str, urls: list, analyzer_meta: dict, report_password: str,
-                 dbx_log_dir: Optional[str] = None,
-                 run_window: Optional[tuple] = None) -> dict:
+                 dbx_log_dir: str | None = None,
+                 run_window: tuple | None = None) -> dict:
     """Persist a generated report to disk and return the public list entry.
 
     SECURITY-REVIEW: ``report_password`` is the AES-256-GCM password the
@@ -2694,7 +2693,7 @@ def _generate_report_password() -> str:
 _RP_ENVRC_KEYS = ("RP_TOKEN", "RP_API_BASE", "DISNEY_DD_API_KEY", "DISNEY_DD_APP_KEY")
 
 
-def _rp_envrc_path() -> Optional[str]:
+def _rp_envrc_path() -> str | None:
     override = os.environ.get("DOKIMOS_PERF_ENVRC")
     if override and os.path.isfile(override):
         return override
@@ -2756,9 +2755,9 @@ def _ensure_rp_credentials() -> None:
                 setattr(mod, attr, val)
 
 
-def _run_generation(urls: list, payload_key: Optional[str] = None,
-                    databricks_log_dir: Optional[str] = None,
-                    run_window: Optional[tuple] = None) -> dict:
+def _run_generation(urls: list, payload_key: str | None = None,
+                    databricks_log_dir: str | None = None,
+                    run_window: tuple | None = None) -> dict:
     _ensure_rp_credentials()
     report_password = _generate_report_password()
     html, meta = generate_report_for_urls(
@@ -2780,7 +2779,7 @@ def _run_generation(urls: list, payload_key: Optional[str] = None,
 _DBX_FILENAME_PREFIXES = ("log4j-", "stdout", "stderr")
 
 
-def _materialize_databricks_uploads(files: list) -> Optional[str]:
+def _materialize_databricks_uploads(files: list) -> str | None:
     """Decode a list of {name, data_b64} dicts into a fresh tempdir. Returns
     the directory path, or None if no recognized files were provided. The
     caller is responsible for shutil.rmtree() on the returned path."""
@@ -2847,7 +2846,7 @@ _dbx_token_cache: dict = {}   # env -> (access_token, expiry_epoch)
 _dbx_jobs_cache: dict = {}    # env -> (epoch_fetched, [ {job_id,name} ])
 
 
-def _dbx_env_ok(env: str) -> Optional[str]:
+def _dbx_env_ok(env: str) -> str | None:
     env = (env or "").strip().lower()
     return env if env in DATABRICKS_PROFILES else None
 
@@ -2880,7 +2879,7 @@ def _dbx_token(env: str) -> str:
     return tok
 
 
-def _dbx_client(env: str):
+def dbx_client(env: str):
     """A databricks-sdk WorkspaceClient for the env, authed with a fresh token."""
     from databricks.sdk import WorkspaceClient
     return WorkspaceClient(host=DATABRICKS_HOSTS[env], token=_dbx_token(env))
@@ -2889,20 +2888,20 @@ def _dbx_client(env: str):
 def _dbx_check_auth(env: str) -> dict:
     """Return {authorized, user, error} for the env's profile."""
     try:
-        me = _dbx_client(env).current_user.me()
+        me = dbx_client(env).current_user.me()
         return {"authorized": True, "user": getattr(me, "user_name", None), "error": None}
     except Exception as exc:
         return {"authorized": False, "user": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _dbx_list_jobs(env: str, q: str = "") -> list:
+def dbx_list_jobs(env: str, q: str = "") -> list:
     """List the workspace's jobs as [{job_id, name}], newest-name-sorted, cached 60s.
     Optional case-insensitive substring filter on the name."""
     import time
     now = time.time()
     cached = _dbx_jobs_cache.get(env)
     if not cached or now - cached[0] > 60:
-        w = _dbx_client(env)
+        w = dbx_client(env)
         jobs = []
         for j in w.jobs.list(limit=100):
             name = (j.settings.name if j.settings else None) or str(j.job_id)
@@ -2931,7 +2930,7 @@ def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, q: str = "") -> li
     import itertools
     now_ms = int(datetime.now().timestamp() * 1000)
     min_end_ms = start_ms + _DBX_RUN_MATCH_SLACK_MS   # run must finish >=20min after test start
-    w = _dbx_client(env)
+    w = dbx_client(env)
     gen = w.jobs.list_runs(start_time_from=max(0, start_ms - _DBX_WINDOW_LOOKBACK_MS),
                            start_time_to=end_ms, expand_tasks=False)
     best = {}  # job_id -> (overlap_ms, run_dict)
@@ -2950,7 +2949,7 @@ def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, q: str = "") -> li
                     "life": (r.state.life_cycle_state.value if r.state and r.state.life_cycle_state else None),
                     "result": (r.state.result_state.value if r.state and r.state.result_state else None),
                 })
-    namecache = {j["job_id"]: j["name"] for j in _dbx_list_jobs(env)}
+    namecache = {j["job_id"]: j["name"] for j in dbx_list_jobs(env)}
     out = []
     for jid, (ov, run) in best.items():
         name = namecache.get(str(jid))
@@ -2961,10 +2960,10 @@ def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, q: str = "") -> li
                 name = str(jid)
         out.append({
             "job_id": str(jid), "name": name, "run_id": str(run["run_id"]),
-            "run_start": _epoch_ms_to_iso(run["start_ms"]),
-            "run_end": _epoch_ms_to_iso(run["end_ms"]),
-            "overlap_start": _epoch_ms_to_iso(run["ov_start"]),
-            "overlap_end": _epoch_ms_to_iso(run["ov_end"]),
+            "run_start": epoch_ms_to_iso(run["start_ms"]),
+            "run_end": epoch_ms_to_iso(run["end_ms"]),
+            "overlap_start": epoch_ms_to_iso(run["ov_start"]),
+            "overlap_end": epoch_ms_to_iso(run["ov_end"]),
             "overlap_sec": max(0, (run["ov_end"] - run["ov_start"]) // 1000),
             "result": run["result"] or run["life"],
         })
@@ -2975,7 +2974,7 @@ def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, q: str = "") -> li
     return out
 
 
-def _iso_to_epoch_ms(iso: Optional[str]) -> Optional[int]:
+def _iso_to_epoch_ms(iso: str | None) -> int | None:
     if not iso:
         return None
     try:
@@ -2988,7 +2987,7 @@ def _iso_to_epoch_ms(iso: Optional[str]) -> Optional[int]:
         return None
 
 
-def _epoch_ms_to_iso(ms: Optional[int]) -> Optional[str]:
+def epoch_ms_to_iso(ms: int | None) -> str | None:
     """Epoch-ms -> ISO-8601 UTC ('...Z'); the UI re-casts to the browser tz."""
     if not ms:
         return None
@@ -3000,7 +2999,7 @@ def _epoch_ms_to_iso(ms: Optional[int]) -> Optional[str]:
 
 def _dbx_recent_runs(env: str, job_id: int, limit: int = 25) -> list:
     """Normalized recent runs for a job: [{run_id, start_ms, end_ms, life, result}]."""
-    w = _dbx_client(env)
+    w = dbx_client(env)
     out = []
     for r in w.jobs.list_runs(job_id=job_id, limit=limit, expand_tasks=False):
         out.append({
@@ -3013,7 +3012,7 @@ def _dbx_recent_runs(env: str, job_id: int, limit: int = 25) -> list:
     return out
 
 
-def _dbx_pick_run(runs: list, test_start_ms: Optional[int], test_end_ms: Optional[int]) -> dict:
+def _dbx_pick_run(runs: list, test_start_ms: int | None, test_end_ms: int | None) -> dict:
     """Choose the run that overlaps the test window AND finishes at least 20 min
     after the test STARTED (run_start <= end AND run_end >= start + 20min; a
     still-running run counts), picking the largest overlap. Returns {run_id,
@@ -3061,7 +3060,7 @@ def _dbfs_read_file(w, path: str, max_bytes: int) -> bytes:
 _DBX_DEFAULT_LOG_BASES = ("dbfs:/cluster-logs",)
 
 
-def _dbx_log_dest(conf) -> Optional[str]:
+def _dbx_log_dest(conf) -> str | None:
     """Extract a DBFS/Volumes destination from a cluster_log_conf, or None."""
     if not conf:
         return None
@@ -3072,7 +3071,7 @@ def _dbx_log_dest(conf) -> Optional[str]:
     return None
 
 
-def _dbx_run_targets(w, run_id: int) -> list:
+def dbx_run_targets(w, run_id: int) -> list:
     """Distinct (cluster_id, driver_dir) pairs for a run's task-clusters whose
     driver logs are retrievable from DBFS/Volumes.
 
@@ -3133,7 +3132,7 @@ def _dbx_run_targets(w, run_id: int) -> list:
     return targets
 
 
-def _dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
+def dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
     """Download a job run's driver logs (log4j/stdout/stderr/stacktrace) into a
     fresh tempdir, in parallel, capped at _DBX_MAX_TOTAL_BYTES. Walks the run's
     tasks -> clusters -> cluster_log_conf (DBFS/Volumes) -> <dest>/<cluster_id>/
@@ -3145,8 +3144,8 @@ def _dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    w = _dbx_client(env)
-    targets = _dbx_run_targets(w, run_id)
+    w = dbx_client(env)
+    targets = dbx_run_targets(w, run_id)
     multi = len(targets) > 1
 
     # 1) Enumerate candidate files (parallel list across clusters) with sizes.
@@ -3228,7 +3227,7 @@ def _dbx_dl_lock():
     return _dbx_downloads_lock
 
 
-def _start_dbx_download(env: str, run_id: int, group_id: Optional[str] = None) -> str:
+def _start_dbx_download(env: str, run_id: int, group_id: str | None = None) -> str:
     """Kick off an async driver-log download; returns a token to poll."""
     import threading
     token = "dl_" + secrets.token_urlsafe(8)
@@ -3252,7 +3251,7 @@ def _run_dbx_download(token: str) -> None:
         def _prog(p):
             with _dbx_dl_lock():
                 rec["progress"] = p
-        res = _dbx_download_run_logs(rec["env"], rec["run_id"], progress=_prog)
+        res = dbx_download_run_logs(rec["env"], rec["run_id"], progress=_prog)
         with _dbx_dl_lock():
             rec.update({"dir": res["dir"], "files": res["files"],
                         "total_bytes": res["total_bytes"], "clusters": res["clusters"],
@@ -7976,7 +7975,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             if windowed:
                 jobs = _dbx_jobs_in_window(env, start_ms, end_ms, q)
             else:
-                jobs = _dbx_list_jobs(env, q)
+                jobs = dbx_list_jobs(env, q)
         except Exception as exc:
             self._send_json(502, {"error": f"{type(exc).__name__}: {exc}"})
             return
@@ -8007,8 +8006,8 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         pick = _dbx_pick_run(runs, start_ms, end_ms)
         view = [{
             "run_id": str(r["run_id"]),
-            "start": _epoch_ms_to_iso(r["start_ms"]),
-            "end": _epoch_ms_to_iso(r["end_ms"]),
+            "start": epoch_ms_to_iso(r["start_ms"]),
+            "end": epoch_ms_to_iso(r["end_ms"]),
             "life": r["life"], "result": r["result"],
         } for r in runs]
         self._send_json(200, {
@@ -8016,7 +8015,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             "matched_run_id": (str(pick["run_id"]) if pick.get("run_id") else None),
             "match_reason": pick.get("reason"), "match_overlap": pick.get("overlap"),
             "runs": view,
-            "test_window": {"start": _epoch_ms_to_iso(start_ms), "end": _epoch_ms_to_iso(end_ms)},
+            "test_window": {"start": epoch_ms_to_iso(start_ms), "end": epoch_ms_to_iso(end_ms)},
         })
 
     def _handle_dbx_download_start(self):

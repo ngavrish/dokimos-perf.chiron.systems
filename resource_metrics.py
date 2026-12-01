@@ -29,7 +29,6 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from typing import Dict, List, Optional
 
 DD_SITE = os.environ.get("DISNEY_DD_SITE", "https://disneystreaming.datadoghq.com")
 
@@ -40,7 +39,7 @@ DEFAULT_SERVICES = ("ifp-service", "ads-ifp-portal-services")
 # Metric -> label. Only metrics that were verified to carry points for these
 # services are listed; adding a name that reports nothing produces an empty lane
 # in the report, which reads as "the service was idle" rather than "not collected".
-METRICS: Dict[str, str] = {
+METRICS: dict[str, str] = {
     "jvm.thread_count": "threads",
     "jvm.heap_memory": "heap_bytes",
     "jvm.non_heap_memory": "non_heap_bytes",
@@ -54,7 +53,7 @@ class DatadogAuthError(RuntimeError):
     pass
 
 
-def _auth_headers() -> Dict[str, str]:
+def _auth_headers() -> dict[str, str]:
     token = os.environ.get("DISNEY_DD_LOGS_TOKEN", "").strip()
     if token:
         return {"Authorization": f"Bearer {token}"}
@@ -68,7 +67,7 @@ def _auth_headers() -> Dict[str, str]:
     )
 
 
-def query_series(query: str, from_ts: int, to_ts: int, timeout: int = 30) -> List[List[float]]:
+def query_series(query: str, from_ts: int, to_ts: int, timeout: int = 30) -> list[list[float]]:
     """Return [[epoch_ms, value], ...] for a Datadog timeseries query.
 
     An empty list means the query resolved but carried no points - a real answer
@@ -90,9 +89,9 @@ def query_series(query: str, from_ts: int, to_ts: int, timeout: int = 30) -> Lis
 
 def collect(
     services=DEFAULT_SERVICES,
-    from_ts: Optional[int] = None,
-    to_ts: Optional[int] = None,
-    env: Optional[str] = None,
+    from_ts: int | None = None,
+    to_ts: int | None = None,
+    env: str | None = None,
 ) -> dict:
     """Pull every metric for every service over one window.
 
@@ -105,7 +104,7 @@ def collect(
 
     out = {"from": from_ts, "to": to_ts, "site": DD_SITE, "services": {}}
     for svc in services:
-        lanes: Dict[str, list] = {}
+        lanes: dict[str, list] = {}
         for metric, label in METRICS.items():
             query = f"avg:{metric}{{{scope.format(svc=svc)}}}"
             try:
@@ -117,7 +116,7 @@ def collect(
     return out
 
 
-def summarise(data: dict) -> List[str]:
+def summarise(data: dict) -> list[str]:
     """One line per service per lane: min, max and the drift across the window.
 
     Drift is the point of the whole thing - a pool that ends far above where it

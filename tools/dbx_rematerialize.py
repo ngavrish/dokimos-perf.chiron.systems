@@ -16,9 +16,9 @@ for d in os.listdir(FIX):
 for r in m:
     if r.get("status")!="ok": continue
     env=r["env"]; rid=int(r["run_id"])
-    w=spa._dbx_client(env)
+    w=spa.dbx_client(env)
     jid=w.jobs.get_run(run_id=rid).job_id
-    res=spa._dbx_download_run_logs(env, rid)
+    res=spa.dbx_download_run_logs(env, rid)
     if not res.get("dir"):
         r["status"]="re-pull empty"; print("EMPTY", env, r["name"]); continue
     safe="".join(c if (c.isalnum() or c in "._-") else "_" for c in r["name"])

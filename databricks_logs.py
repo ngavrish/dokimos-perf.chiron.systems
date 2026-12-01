@@ -26,10 +26,10 @@ import json
 import re
 import sys
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Optional
 
 
 @dataclass
@@ -40,8 +40,8 @@ class LogEvent:
     logger: str
     message: str
     approx: bool = False                      # True if timestamp inferred from nearby anchor
-    end_timestamp: Optional[datetime] = None  # PHASE intervals: completion time
-    duration_s: Optional[float] = None        # PHASE intervals: known duration from log line
+    end_timestamp: datetime | None = None  # PHASE intervals: completion time
+    duration_s: float | None = None        # PHASE intervals: known duration from log line
 
     def to_dict(self) -> dict:
         d = {
@@ -113,7 +113,7 @@ def _open_text(path: Path):
 def parse_log4j_file(path: Path) -> Iterator[LogEvent]:
     """Yields one LogEvent per log4j header line. Continuation lines
     (stack traces, etc.) are appended to the preceding event's message."""
-    current: Optional[LogEvent] = None
+    current: LogEvent | None = None
     with _open_text(path) as f:
         for raw in f:
             line = raw.rstrip("\n")
@@ -134,7 +134,7 @@ def parse_log4j_file(path: Path) -> Iterator[LogEvent]:
         yield current
 
 
-def _filename_default_ts(name: str) -> Optional[datetime]:
+def _filename_default_ts(name: str) -> datetime | None:
     """If the filename embeds an hour (stdout--YYYY-MM-DD--HH-MM.txt), return
     that as a UTC datetime to seed latest_ts. Used as a coarse fallback for
     untimestamped phase markers in files that lack any inline anchor."""
@@ -170,14 +170,14 @@ def _scan_anchors(lines: list) -> tuple:
 
 
 def _nearest_ts(
-    idx: int, line_idx: list, ts_list: list, fallback: Optional[datetime]
-) -> Optional[datetime]:
+    idx: int, line_idx: list, ts_list: list, fallback: datetime | None
+) -> datetime | None:
     """Return the timestamp of the anchor whose line number is closest to idx.
     line_idx is assumed sorted ascending (it is, since we collect top-down)."""
     if not line_idx:
         return fallback
     pos = bisect.bisect_left(line_idx, idx)
-    best: Optional[tuple] = None  # (distance, ts)
+    best: tuple | None = None  # (distance, ts)
     if pos > 0:
         best = (abs(idx - line_idx[pos - 1]), ts_list[pos - 1])
     if pos < len(line_idx):
@@ -303,8 +303,8 @@ def _refine_phase_intervals(events: list) -> None:
 
 def fetch_databricks_logs(
     log_dir,
-    start: Optional[datetime] = None,
-    end: Optional[datetime] = None,
+    start: datetime | None = None,
+    end: datetime | None = None,
 ) -> list:
     """Walk a log directory, parse all three known stream types, and return
     a single time-sorted list of LogEvents, optionally filtered to a window."""

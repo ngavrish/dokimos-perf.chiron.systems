@@ -30,6 +30,8 @@ Options:
 Opens an HTML report at http://localhost:9999
 """
 
+from __future__ import annotations
+
 import argparse
 import http.server
 import json
@@ -44,7 +46,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from statistics import median as _median
 from statistics import quantiles as _quantiles
-from typing import Optional
 from zoneinfo import ZoneInfo
 
 from databricks_logs import fetch_databricks_logs
@@ -1612,7 +1613,7 @@ def get_cache_path(launch_id: str, with_responses: bool = False) -> str:
     return os.path.join(LOGS_DIR, f"{launch_id}{suffix}.json")
 
 
-def load_logs_from_cache(launch_id: str, with_responses: bool = False) -> Optional[dict]:
+def load_logs_from_cache(launch_id: str, with_responses: bool = False) -> dict | None:
     """Load logs from cache if available."""
     cache_path = get_cache_path(launch_id, with_responses)
     if os.path.exists(cache_path):
@@ -1654,7 +1655,7 @@ def get_dd_cache_path(launch_id: str) -> str:
     return os.path.join(LOGS_DIR, f"{launch_id}_dd.json")
 
 
-def load_dd_traces_from_cache(launch_id: str) -> Optional[list]:
+def load_dd_traces_from_cache(launch_id: str) -> list | None:
     """Load Datadog traces from cache if available."""
     cache_path = get_dd_cache_path(launch_id)
     if os.path.exists(cache_path):
@@ -1959,7 +1960,7 @@ def analyze_timings_detailed(logs_data: dict) -> dict:
     return endpoint_data
 
 
-def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, payload_key: str = None, report_password: Optional[str] = None) -> str:
+def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, payload_key: str = None, report_password: str | None = None) -> str:
     """Generate HTML report.
 
     When ``report_password`` is non-empty (or the module-level
@@ -2486,7 +2487,7 @@ def print_multi_comparison(launch_labels: list, logs_list: list, timings_list: l
     print('=' * 100)
 
 
-def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings_list: list, detailed_timings_list: list = None, launch_timestamps: list = None, launch_ids: list = None, report_password: Optional[str] = None, databricks_events: list = None) -> str:
+def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings_list: list, detailed_timings_list: list = None, launch_timestamps: list = None, launch_ids: list = None, report_password: str | None = None, databricks_events: list = None) -> str:
     """Generate HTML comparison report for multiple launches.
 
     When ``len(launch_labels) >= 4`` the report renders as four tabs:
@@ -3277,7 +3278,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
     # Lanes (top to bottom in the chart): RP launches, Databricks phases,
     # Databricks point events (business loggers, near-collocated events
     # collapsed into bursts), per-endpoint slow requests (>3s).
-    timeline_data: Optional[dict] = None
+    timeline_data: dict | None = None
     if databricks_events:
         _DB_INTERESTING_PREFIXES = (
             'OlapIngestTaskDatabricks', 'DbAccessor', 'DatabricksAccessor',

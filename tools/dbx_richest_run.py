@@ -45,7 +45,7 @@ def candidates():
 
 def score(env, run_id):
     """Download a run's logs, return (business, phase, events, bytes, tmpdir) or None."""
-    res = spa._dbx_download_run_logs(env, run_id)
+    res = spa.dbx_download_run_logs(env, run_id)
     d = res.get("dir")
     if not d:
         return None
@@ -62,14 +62,14 @@ def main():
     manifest = []
     for i, (env, jid, name) in enumerate(cands, 1):
         log(f"[{i}/{len(cands)}] {env}:{name}")
-        w = spa._dbx_client(env)
+        w = spa.dbx_client(env)
         best = None
         scanned = 0
         for br in itertools.islice(w.jobs.list_runs(job_id=jid, expand_tasks=False), MAXRUNS):
             if br.start_time is None:
                 continue
             try:
-                if not spa._dbx_run_targets(w, br.run_id):
+                if not spa.dbx_run_targets(w, br.run_id):
                     continue
             except Exception:
                 continue
@@ -80,7 +80,7 @@ def main():
                 log(f"    run {br.run_id} score err: {type(exc).__name__}"); continue
             if not s:
                 continue
-            s["start"] = spa._epoch_ms_to_iso(br.start_time)
+            s["start"] = spa.epoch_ms_to_iso(br.start_time)
             if best is None or (s["business"], s["bytes"]) > (best["business"], best["bytes"]):
                 if best:
                     shutil.rmtree(best["dir"], ignore_errors=True)
