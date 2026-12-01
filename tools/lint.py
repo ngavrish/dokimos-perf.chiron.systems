@@ -14,10 +14,10 @@ MYPY_CODE = re.compile(r": error: .*\[([a-z0-9-]+)\]$")
 
 
 def tool(executable: str) -> str:
-    found = shutil.which(executable)
-    if found is None:
+    executable_path = shutil.which(executable)
+    if executable_path is None:
         sys.exit(f"lint REFUSED: {executable} is not installed (pip install -r tools/lint-requirements.txt)")
-    return found
+    return executable_path
 
 
 def ruff_counts() -> Counter[str]:
