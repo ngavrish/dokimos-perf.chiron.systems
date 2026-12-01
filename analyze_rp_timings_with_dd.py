@@ -16,17 +16,14 @@ tabbed comparison, etc.).
 import os
 import sys
 
+# This file lives *inside* the rp_perf_report package directory. To import the
+# package by its top-level name we add the package's parent directory (~/work,
+# or wherever the package was placed) to sys.path.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from rp_perf_report.analyzer import main as _main
+
 
 def _run() -> None:
-    # This file lives *inside* the rp_perf_report package directory. To
-    # import the package by its top-level name we add the package's parent
-    # directory (~/work, or wherever the package was placed) to sys.path.
-    _pkg_dir = os.path.dirname(os.path.abspath(__file__))
-    _parent = os.path.dirname(_pkg_dir)
-    if _parent not in sys.path:
-        sys.path.insert(0, _parent)
-
-    from rp_perf_report.analyzer import main as _main
     _main()
 
 

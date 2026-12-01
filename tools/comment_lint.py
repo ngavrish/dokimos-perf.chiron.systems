@@ -41,9 +41,9 @@ def at_head(path: str) -> str:
     return git("show", f"HEAD:{path}")
 
 
-def hunks(merge_base: str, path: str) -> tuple[set[int], Counter]:
+def hunks(merge_base: str, path: str) -> tuple[set[int], Counter[str]]:
     added: set[int] = set()
-    removed: Counter = Counter()
+    removed: Counter[str] = Counter()
     new_line_no = 0
     for diff_line in git("diff", "-U0", merge_base, "HEAD", "--", path).splitlines():
         if diff_line.startswith("@@"):

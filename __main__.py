@@ -27,7 +27,7 @@ def _wants_spa(argv: list) -> bool:
         if arg in ("--key", "-k"):
             skip_next = True
             continue
-        if arg.startswith("--key=") or arg.startswith("-k="):
+        if arg.startswith(("--key=", "-k=")):
             continue
         if arg in ("-h", "--help"):
             return False
