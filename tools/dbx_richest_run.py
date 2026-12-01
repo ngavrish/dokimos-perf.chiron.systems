@@ -36,23 +36,19 @@ class RunScore(TypedDict, total=False):
     start: str | None
 
 
-ManifestRow = TypedDict(
-    "ManifestRow",
-    {
-        "env": str,
-        "name": str,
-        "job_id": str,
-        "run_id": str,
-        "run_start": str | None,
-        "scanned_runs": int,
-        "bytes": int,
-        "events": int,
-        "business_events": int,
-        "phase_events": int,
-        "fixture_dir": str,
-        "status": str,
-    }, total=False,
-)
+class ManifestRow(TypedDict, total=False):
+    env: str
+    name: str
+    job_id: str
+    run_id: str
+    run_start: str | None
+    scanned_runs: int
+    bytes: int
+    events: int
+    business_events: int
+    phase_events: int
+    fixture_dir: str
+    status: str
 
 
 def log(message: str) -> None:

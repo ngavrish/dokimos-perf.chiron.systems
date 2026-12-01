@@ -33,22 +33,18 @@ class PickedRun(TypedDict):
     end_ms: int | None
 
 
-SurveyRow = TypedDict(
-    "SurveyRow",
-    {
-        "job_id": str,
-        "name": str,
-        "status": str | None,
-        "run_id": str | None,
-        "run_window": str | None,
-        "bytes": int,
-        "files": int,
-        "events": int,
-        "business_events": int,
-        "phase_events": int,
-        "top_loggers": list[str],
-    },
-)
+class SurveyRow(TypedDict):
+    job_id: str
+    name: str
+    status: str | None
+    run_id: str | None
+    run_window: str | None
+    bytes: int
+    files: int
+    events: int
+    business_events: int
+    phase_events: int
+    top_loggers: list[str]
 
 
 def log(message: str) -> None:
