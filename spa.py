@@ -435,19 +435,19 @@ EST_SEC_PER_SCENARIO = float(os.environ.get("DOKIMOS_EST_SEC_PER_SCENARIO", "15"
 EST_FIXED_OVERHEAD_SEC = float(os.environ.get("DOKIMOS_EST_FIXED_OVERHEAD_SEC", "40"))
 
 
-def _clamp_scenario_retry(val: JsonValue) -> int:
+def _clamp_scenario_retry(raw_retry: JsonValue) -> int:
     """Translate the Tests-panel 'Retries' field into an IFP_SCENARIO_RETRY
     value (max attempts per scenario; 1 = run once, no retry).
 
     Blank/garbage -> 3 (the suite's environment.py default). Otherwise clamp
     to [1, SCENARIO_RETRY_CEILING] so a typo can't spin every failing scenario
     forever (each retry re-runs the scenario + backoff)."""
-    if val is None or (isinstance(val, str) and not val.strip()):
+    if raw_retry is None or (isinstance(raw_retry, str) and not raw_retry.strip()):
         return SCENARIO_RETRY_DEFAULT
-    if not isinstance(val, (str, int, float)):
+    if not isinstance(raw_retry, (str, int, float)):
         return SCENARIO_RETRY_DEFAULT
     try:
-        n = int(val)
+        n = int(raw_retry)
     except ValueError:
         return SCENARIO_RETRY_DEFAULT
     return max(1, min(SCENARIO_RETRY_CEILING, n))
@@ -790,8 +790,8 @@ def _build_regression_command(pipeline: JsonObject) -> tuple[list[str], str]:
     return ["bash", "-lc", script], script
 
 
-def shlex_quote(text: str) -> str:
-    return shlex.quote(str(text))
+def shlex_quote(raw_text: str) -> str:
+    return shlex.quote(str(raw_text))
 
 
 # Regex for spotting a Report Portal launch URL in behavex output. The IFP
@@ -811,8 +811,8 @@ _RP_LAUNCH_INFO_RE = re.compile(r"launch_info:.*?['\"]id['\"]\s*:\s*(\d+)")
 _RP_LAUNCH_ID_RE = re.compile(r"ReportPortal Launch ID:\s*(\S+)")
 
 
-def _extract_rp_url(line: str) -> tuple[str, bool] | None:
-    """Find a Report Portal launch URL in (or derivable from) `line`.
+def _extract_rp_url(output_line: str) -> tuple[str, bool] | None:
+    """Find a Report Portal launch URL in (or derivable from) `output_line`.
 
     Returns ``(url, is_numeric)`` or ``None``. ``is_numeric`` is True when the
     URL uses Report Portal's numeric launch id (the form the UI deep-link
@@ -821,13 +821,13 @@ def _extract_rp_url(line: str) -> tuple[str, bool] | None:
     so the caller uses this flag to upgrade a provisional UUID link to the numeric one.
 
     Preference: a full printed URL > numeric launch_info id > UUID Launch ID."""
-    printed_url = _RP_URL_RE.search(line)
+    printed_url = _RP_URL_RE.search(output_line)
     if printed_url:
         return (printed_url.group(1), True)
-    numeric_id = _RP_LAUNCH_INFO_RE.search(line)
+    numeric_id = _RP_LAUNCH_INFO_RE.search(output_line)
     if numeric_id:
         return (f"{RP_ENDPOINT}/ui/#{RP_PROJECT}/launches/all/{numeric_id.group(1)}", True)
-    uuid_id = _RP_LAUNCH_ID_RE.search(line)
+    uuid_id = _RP_LAUNCH_ID_RE.search(output_line)
     if uuid_id and uuid_id.group(1).lower() != "none":
         launch_token = uuid_id.group(1)
         return (f"{RP_ENDPOINT}/ui/#{RP_PROJECT}/launches/all/{launch_token}", launch_token.isdigit())
@@ -850,9 +850,9 @@ def _append_pipeline_log(pipeline_id: str, *lines: str, **mut: JsonValue) -> Non
                 logs = list_field(pipeline, "logs")
                 logs.extend(lines)
                 if len(logs) > MAX_LOG_LINES:
-                    head, tail = logs[:LOG_HEAD_LINES], logs[-(MAX_LOG_LINES - LOG_HEAD_LINES - 1):]
-                    dropped = len(logs) - len(head) - len(tail)
-                    pipeline["logs"] = [*head, f"[... {dropped} earlier log lines truncated ...]", *tail]
+                    head_lines, tail = logs[:LOG_HEAD_LINES], logs[-(MAX_LOG_LINES - LOG_HEAD_LINES - 1):]
+                    dropped = len(logs) - len(head_lines) - len(tail)
+                    pipeline["logs"] = [*head_lines, f"[... {dropped} earlier log lines truncated ...]", *tail]
                 pipeline.update(mut)
                 break
         _save_pipelines(pipelines)
@@ -1013,7 +1013,7 @@ class _ScenarioBlock:
     tags: set[str]
     outline: bool
     title: str
-    rows: int = 0
+    example_rows: int = 0
 
 
 @dataclass(frozen=True)
@@ -1087,7 +1087,7 @@ def _scan_feature_file(path: str) -> list[FeatureScenario]:
             if not ex_header_seen:
                 ex_header_seen = True          # first row is the column header
             elif current is not None:
-                current.rows += 1
+                current.example_rows += 1
             continue
         if in_examples:
             in_examples = False                # any non-table line ends the block
@@ -1098,7 +1098,7 @@ def _scan_feature_file(path: str) -> list[FeatureScenario]:
         FeatureScenario(
             title=block.title,
             tags=feature_tags | block.tags,
-            count=block.rows if (block.outline and block.rows > 0) else 1,
+            count=block.example_rows if (block.outline and block.example_rows > 0) else 1,
         )
         for block in blocks
     ]
@@ -1294,8 +1294,8 @@ class _ScenarioProgress:
         self.seen: set[str] = set()
         self.first_seen: float | None = None
 
-    def update(self, line: str) -> None:
-        marker = _SCENARIO_MARKER_RE.search(line)
+    def update(self, output_line: str) -> None:
+        marker = _SCENARIO_MARKER_RE.search(output_line)
         if not marker:
             return
         scenario_title = marker.group(1).strip()
@@ -1407,16 +1407,16 @@ def _stream_run_output(pipeline_id: str, proc: subprocess.Popen[str], assets: di
     rp_url_locked = False
     try:
         for raw_line in proc.stdout or ():
-            line = raw_line.rstrip("\r\n")
-            if not line:
+            output_line = raw_line.rstrip("\r\n")
+            if not output_line:
                 continue
-            progress.update(line)
+            progress.update(output_line)
             if (not image_missing_hint_emitted and (
-                "Unable to find image" in line or "pull access denied" in line
+                "Unable to find image" in output_line or "pull access denied" in output_line
             )):
                 image_missing_hint_emitted = True
                 buffer.lines.extend([
-                    line,
+                    output_line,
                     f"[{_now_iso()}] HINT: build the image first --",
                     f"[{_now_iso()}]   cd {assets['rel_root']}",
                     f"[{_now_iso()}]   DOCKER_BUILDKIT=1 docker build -f {assets['dockerfile']} -t {DOCKER_IMAGE} .",
@@ -1424,19 +1424,19 @@ def _stream_run_output(pipeline_id: str, proc: subprocess.Popen[str], assets: di
                 buffer.flush(force=True)
                 continue
             if not rp_url_locked:
-                launch_link = _extract_rp_url(line)
+                launch_link = _extract_rp_url(output_line)
                 if launch_link:
                     candidate, is_numeric = launch_link
                     if is_numeric or rp_url_found is None:
                         rp_url_found = candidate
                         buffer.pending["rp_url"] = candidate
-                        buffer.lines.append(line)
+                        buffer.lines.append(output_line)
                         buffer.lines.append(f"[{_now_iso()}] Report Portal launch: {candidate}")
                         buffer.flush(force=True)
                     if is_numeric:
                         rp_url_locked = True
                     continue
-            buffer.lines.append(line)
+            buffer.lines.append(output_line)
             buffer.flush()
         buffer.flush(force=True)
     except RUNNER_ERRORS as exc:
@@ -1461,7 +1461,7 @@ def _run_pipeline(pipeline_id: str) -> None:
     outermost try/except ensures even a bug here can't strand a record."""
     try:
         with _pipelines_lock():
-            rec = next((p for p in _load_pipelines() if p.get("id") == pipeline_id), None)
+            rec = next((pending for pending in _load_pipelines() if pending.get("id") == pipeline_id), None)
         if rec is None:
             return
         if REGRESSION_LIKE:
@@ -1944,8 +1944,8 @@ DEFAULT_PARALLEL = 2
 SCHEDULE_DEFAULT_DELAY_HOURS = 1
 
 
-def _scheduled_for(cfg: JsonObject, now: datetime) -> str:
-    scheduled_str = cfg.get("scheduled_for")
+def _scheduled_for(run_config: JsonObject, now: datetime) -> str:
+    scheduled_str = run_config.get("scheduled_for")
     if scheduled_str:
         try:
             parsed = datetime.fromisoformat(str(scheduled_str).replace("Z", "+00:00"))
@@ -1984,7 +1984,7 @@ def _discovery_fields(record: JsonObject, tests: str, parallel: int, created_at:
     )
 
 
-def _create_pipeline(cfg: JsonObject, iteration_index: int = 1, iteration_count: int = 1,
+def _create_pipeline(run_config: JsonObject, iteration_index: int = 1, iteration_count: int = 1,
                      group_id: str | None = None,
                      group_name: str | None = None,
                      *, persist: bool = True) -> JsonObject:
@@ -1993,26 +1993,26 @@ def _create_pipeline(cfg: JsonObject, iteration_index: int = 1, iteration_count:
     burst, ``iteration_index`` / ``iteration_count`` drive name suffixing
     (e.g. ``nightly-smoke-1``, ``nightly-smoke-2``) and ``group_id`` links the
     iterations into one report package (see [groups.json])."""
-    kind = text_field(cfg, "kind") if cfg.get("kind") in _PIPELINE_KINDS else "now"
+    kind = text_field(run_config, "kind") if run_config.get("kind") in _PIPELINE_KINDS else "now"
     now = datetime.now().astimezone()
     created_at = now.isoformat(timespec="seconds")
     if kind == "now":
         status, scheduled_for = "queued", None
     else:
-        status, scheduled_for = "scheduled", _scheduled_for(cfg, now)
+        status, scheduled_for = "scheduled", _scheduled_for(run_config, now)
 
-    title = (group_name or text_field(cfg, "name")).strip()
+    title = (group_name or text_field(run_config, "name")).strip()
     if not title:
         title = f"{kind}-{now.strftime('%Y%m%d-%H%M%S')}"
     if iteration_count > 1:
         title = f"{title}-{iteration_index}"
 
-    env = (text_field(cfg, "env") or "prod").lower()
-    parallel = max(1, min(MAX_PARALLEL, int_field(cfg, "parallel") or DEFAULT_PARALLEL))
-    feature = text_field(cfg, "feature").strip()
-    tests = text_field(cfg, "tests").strip()
-    max_runtime_sec = _clamp_max_runtime_sec(cfg.get("max_runtime_min"))
-    scenario_retry = _clamp_scenario_retry(cfg.get("scenario_retry"))
+    env = (text_field(run_config, "env") or "prod").lower()
+    parallel = max(1, min(MAX_PARALLEL, int_field(run_config, "parallel") or DEFAULT_PARALLEL))
+    feature = text_field(run_config, "feature").strip()
+    tests = text_field(run_config, "tests").strip()
+    max_runtime_sec = _clamp_max_runtime_sec(run_config.get("max_runtime_min"))
+    scenario_retry = _clamp_scenario_retry(run_config.get("scenario_retry"))
     pipeline_id = _new_pipeline_id()
     logs: list[JsonValue] = [(
         f"[{created_at}] pipeline {pipeline_id} created "
@@ -2039,8 +2039,8 @@ def _create_pipeline(cfg: JsonObject, iteration_index: int = 1, iteration_count:
         "parallel":      parallel,
         "feature":       feature,
         "tests":         tests,
-        "preset":        text_field(cfg, "preset").strip(),
-        "random20":      bool(cfg.get("random20")),
+        "preset":        text_field(run_config, "preset").strip(),
+        "random20":      bool(run_config.get("random20")),
         "max_runtime_sec": max_runtime_sec,
         "scenario_retry": scenario_retry,
         "group_id":      group_id,
@@ -2082,7 +2082,7 @@ def _discover_environments() -> list[str]:
     envrc_path = os.path.join(TESTS_DIR, "tests", ".envrc")
     if not os.path.isfile(envrc_path):
         return ["prod"]
-    found: set[str] = set()
+    known_envs: set[str] = set()
     pat = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", re.MULTILINE)
     try:
         with open(envrc_path, encoding="utf-8", errors="replace") as envrc_file:
@@ -2093,7 +2093,7 @@ def _discover_environments() -> list[str]:
         envrc_key = envrc_match.group(1).lower()
         for env in canonical_order:
             if envrc_key.endswith("_" + env):
-                found.add(env)
+                known_envs.add(env)
                 break
     # 'prod' and 'uat' are ALWAYS offered. The suffix scan only finds envs that
     # carry `_<env>` creds in .envrc, but the IFP suite supports both natively
@@ -2102,8 +2102,8 @@ def _discover_environments() -> list[str]:
     # MUD ifp_dplus_lineitem_uat) rather than _uat-suffixed vars -- so the scan
     # never discovers it. .envrc is team-managed and must not be edited, so we
     # surface uat here. prod stays offered so the default works on a sparse .envrc.
-    found.update({"prod", "uat"})
-    return [e for e in canonical_order if e in found]
+    known_envs.update({"prod", "uat"})
+    return [e for e in canonical_order if e in known_envs]
 
 
 @dataclass
@@ -2126,13 +2126,13 @@ def _tree_node(abs_path: str, rel: str) -> _TreeNode:
     if not os.path.isdir(abs_path):
         return _TreeNode(label, "file", rel, os.path.getsize(abs_path) if os.path.exists(abs_path) else 0)
     try:
-        entries = sorted(os.listdir(abs_path), key=str.lower)
+        child_names = sorted(os.listdir(abs_path), key=str.lower)
     except OSError:
-        entries = []
+        child_names = []
     children = [
-        _tree_node(os.path.join(abs_path, entry), os.path.join(rel, entry) if rel else entry)
-        for entry in entries
-        if not entry.startswith(".DS_Store") and entry not in _TESTS_SKIP_DIRS
+        _tree_node(os.path.join(abs_path, child_name), os.path.join(rel, child_name) if rel else child_name)
+        for child_name in child_names
+        if not child_name.startswith(".DS_Store") and child_name not in _TESTS_SKIP_DIRS
     ]
     children.sort(key=lambda child: (0 if child.kind == "dir" else 1, child.label.lower()))
     return _TreeNode(label, "dir", rel, 0, children)
@@ -2929,7 +2929,7 @@ class DbxRun:
     start_ms: int | None
     end_ms: int | None
     life: str | None
-    result: str | None
+    outcome: str | None
 
 
 @dataclass(frozen=True)
@@ -2947,7 +2947,7 @@ class _WindowRun:
     overlap_start: int
     overlap_end: int
     life: str | None
-    result: str | None
+    outcome: str | None
 
 
 @dataclass(frozen=True)
@@ -3057,7 +3057,7 @@ def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, query: str = "") -
                     run_id=sdk_run.run_id, start_ms=run_start, end_ms=sdk_run.end_time or None,
                     overlap_start=overlap_start, overlap_end=overlap_end,
                     life=(sdk_run.state.life_cycle_state.value if sdk_run.state and sdk_run.state.life_cycle_state else None),
-                    result=(sdk_run.state.result_state.value if sdk_run.state and sdk_run.state.result_state else None),
+                    outcome=(sdk_run.state.result_state.value if sdk_run.state and sdk_run.state.result_state else None),
                 ))
     known_names = {job["job_id"]: job["name"] for job in dbx_list_jobs(env)}
     matches: list[JsonObject] = []
@@ -3075,7 +3075,7 @@ def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, query: str = "") -
             "overlap_start": epoch_ms_to_iso(window_run.overlap_start),
             "overlap_end": epoch_ms_to_iso(window_run.overlap_end),
             "overlap_sec": max(0, (window_run.overlap_end - window_run.overlap_start) // MS_PER_SECOND),
-            "result": window_run.result or window_run.life,
+            "result": window_run.outcome or window_run.life,
         })
     if query:
         lowered_query = query.lower()
@@ -3116,7 +3116,7 @@ def _dbx_recent_runs(env: str, job_id: int, limit: int = 25) -> list[DbxRun]:
             start_ms=run_entry.start_time or None,
             end_ms=run_entry.end_time or None,
             life=(run_entry.state.life_cycle_state.value if run_entry.state and run_entry.state.life_cycle_state else None),
-            result=(run_entry.state.result_state.value if run_entry.state and run_entry.state.result_state else None),
+            outcome=(run_entry.state.result_state.value if run_entry.state and run_entry.state.result_state else None),
         )
         for run_entry in client.jobs.list_runs(job_id=job_id, limit=limit, expand_tasks=False)
     ]
@@ -8102,7 +8102,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             "run_id": str(run.run_id),
             "start": epoch_ms_to_iso(run.start_ms),
             "end": epoch_ms_to_iso(run.end_ms),
-            "life": run.life, "result": run.result,
+            "life": run.life, "result": run.outcome,
         } for run in runs]
         self._send_json(200, {
             "env": env, "job_id": str(job_id),
