@@ -61,7 +61,7 @@ class LogsPage(TypedDict, total=False):
 
 class LogsData(TypedDict, total=False):
     content: list[LogEntry]
-    log_items: list[LogEntry]
+    items: list[LogEntry]
     page: LogsPage
 
 
