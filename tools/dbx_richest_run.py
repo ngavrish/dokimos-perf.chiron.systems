@@ -4,8 +4,15 @@ recent log-bearing runs, download+parse each, and keep the single run with the
 MOST business-logger events (tiebreak: size) as a canonical fixture under
 reports/_dbx_fixtures/<env>__<pipeline>/. Writes a manifest. Read-only against
 Databricks (never triggers a run). Usage: dbx_richest_run.py [max_runs]"""
-import json, os, shutil, sys, itertools
-from collections import Counter
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import shutil
+import sys
+from typing import TypedDict
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import spa
 from databricks_logs import fetch_databricks_logs
@@ -19,90 +26,125 @@ BUSINESS = ("OlapIngestTaskDatabricks", "DbAccessor", "DatabricksAccessor",
 # Families worth deep-scanning for richness (emit business loggers / phase markers).
 FAMILIES = ("evaluation", "forecast", "allocation_availability")
 
-def log(m): print(m, flush=True)
+class RunScore(TypedDict, total=False):
+    business: int
+    phase: int
+    events: int
+    bytes: int
+    dir: str
+    run_id: str
+    start: str | None
 
-def candidates():
+
+class ManifestRow(TypedDict, total=False):
+    env: str
+    job_name: str
+    job_id: str
+    run_id: str
+    run_start: str | None
+    scanned_runs: int
+    bytes: int
+    events: int
+    business_events: int
+    phase_events: int
+    fixture_dir: str
+    status: str
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def candidates() -> list[tuple[str, int, str]]:
     seen, out = set(), []
     for env, p in [("prod", "reports/_dbx_survey/summary.json"),
                    ("uat", "reports/_dbx_survey_uat/summary.json")]:
         try:
-            rows = json.load(open(os.path.join(ROOT, p)))
-        except Exception:
+            with open(os.path.join(ROOT, p)) as summary_file:
+                summary_rows = json.load(summary_file)
+        except (OSError, ValueError):
             continue
-        for r in rows:
-            if r["status"] != "ok":
+        for summary_row in summary_rows:
+            if summary_row["status"] != "ok":
                 continue
-            nm = r["name"]
-            if r.get("business_events", 0) > 0 or any(f in nm for f in FAMILIES):
-                key = (env, r["job_id"])
-                if key not in seen:
-                    seen.add(key); out.append((env, int(r["job_id"]), nm))
+            job_name = summary_row["job_name"]
+            if summary_row.get("business_events", 0) > 0 or any(family in job_name for family in FAMILIES):
+                job_key = (env, summary_row["job_id"])
+                if job_key not in seen:
+                    seen.add(job_key)
+                    out.append((env, int(summary_row["job_id"]), job_name))
     return out
 
-def score(env, run_id):
+def score(env: str, run_id: int) -> RunScore | None:
     """Download a run's logs, return (business, phase, events, bytes, tmpdir) or None."""
-    res = spa._dbx_download_run_logs(env, run_id)
-    d = res.get("dir")
-    if not d:
+    download = spa.dbx_download_run_logs(env, run_id)
+    log_dir = download.directory
+    if not log_dir:
         return None
-    ev = fetch_databricks_logs(d)
-    biz = sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS))
-    ph = sum(1 for e in ev if e.level == "PHASE")
-    return {"business": biz, "phase": ph, "events": len(ev),
-            "bytes": res.get("total_bytes", 0), "dir": d, "run_id": str(run_id)}
+    log_events = fetch_databricks_logs(log_dir)
+    business_count = sum(1 for log_event in log_events if log_event.level != "PHASE" and log_event.logger.startswith(BUSINESS))
+    phase_count = sum(1 for log_event in log_events if log_event.level == "PHASE")
+    return {"business": business_count, "phase": phase_count, "events": len(log_events),
+            "bytes": download.total_bytes, "dir": log_dir, "run_id": str(run_id)}
 
-def main():
+def main() -> None:
     os.makedirs(FIX, exist_ok=True)
     cands = candidates()
     log(f"richest-run pass over {len(cands)} pipelines, up to {MAXRUNS} runs each")
-    manifest = []
+    manifest: list[ManifestRow] = []
     for i, (env, jid, name) in enumerate(cands, 1):
         log(f"[{i}/{len(cands)}] {env}:{name}")
-        w = spa._dbx_client(env)
-        best = None
+        client = spa.dbx_client(env)
+        best: RunScore | None = None
         scanned = 0
-        for br in itertools.islice(w.jobs.list_runs(job_id=jid, expand_tasks=False), MAXRUNS):
-            if br.start_time is None:
+        for base_run in itertools.islice(client.jobs.list_runs(job_id=jid, expand_tasks=False), MAXRUNS):
+            if base_run.start_time is None:
                 continue
             try:
-                if not spa._dbx_run_targets(w, br.run_id):
+                if not spa.dbx_run_targets(client, base_run.run_id):
                     continue
-            except Exception:
+            except OSError:
                 continue
             scanned += 1
             try:
-                s = score(env, br.run_id)
-            except Exception as exc:
-                log(f"    run {br.run_id} score err: {type(exc).__name__}"); continue
-            if not s:
+                richness = score(env, base_run.run_id)
+            except (OSError, ValueError, KeyError) as exc:
+                log(f"    run {base_run.run_id} score err: {type(exc).__name__}")
                 continue
-            s["start"] = spa._epoch_ms_to_iso(br.start_time)
-            if best is None or (s["business"], s["bytes"]) > (best["business"], best["bytes"]):
+            if not richness:
+                continue
+            richness["start"] = spa.epoch_ms_to_iso(base_run.start_time)
+            if best is None or (richness["business"], richness["bytes"]) > (best["business"], best["bytes"]):
                 if best:
                     shutil.rmtree(best["dir"], ignore_errors=True)
-                best = s
+                best = richness
             else:
-                shutil.rmtree(s["dir"], ignore_errors=True)
+                shutil.rmtree(richness["dir"], ignore_errors=True)
         if not best:
-            log("    no scorable runs");
-            manifest.append({"env": env, "name": name, "status": "no logs"}); _save(manifest); continue
+            log("    no scorable runs")
+            manifest.append({"env": env, "job_name": name, "status": "no logs"})
+            _save(manifest)
+            continue
         # Key the dir by env+job_id so different jobs that share a display name
         # (e.g. a scheduled job and its dev clone) don't overwrite each other.
         safe = "".join(c if (c.isalnum() or c in "._-") else "_" for c in name)
         dest = os.path.join(FIX, f"{env}__{jid}__{safe}")
         shutil.rmtree(dest, ignore_errors=True)
         shutil.move(best["dir"], dest)
-        rec = {"env": env, "name": name, "job_id": str(jid), "run_id": best["run_id"],
+        rec: ManifestRow = {"env": env, "job_name": name, "job_id": str(jid), "run_id": best["run_id"],
                "run_start": best["start"], "scanned_runs": scanned, "bytes": best["bytes"],
                "events": best["events"], "business_events": best["business"],
                "phase_events": best["phase"], "fixture_dir": os.path.relpath(dest, ROOT),
                "status": "ok"}
-        manifest.append(rec); _save(manifest)
+        manifest.append(rec)
+        _save(manifest)
         log(f"    RICHEST: run {best['run_id']} ({best['start']}) {best['bytes']//1048576}MB "
             f"biz={best['business']} phase={best['phase']} (of {scanned} runs)")
     log("RICHEST-RUN PASS DONE -> " + MANIFEST)
 
-def _save(m): json.dump(m, open(MANIFEST, "w"), indent=2)
+def _save(manifest: list[ManifestRow]) -> None:
+    with open(MANIFEST, "w") as manifest_file:
+        json.dump(manifest, manifest_file, indent=2)
 
 if __name__ == "__main__":
     main()

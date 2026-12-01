@@ -3,11 +3,22 @@
 deeper run history (up to LIMIT runs) for the most recent run that actually has
 driver logs, download + parse it. Updates reports/_dbx_survey/summary.json in
 place. Read-only against Databricks (never triggers a run)."""
-import json, os, shutil, sys
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import shutil
+import sys
 from collections import Counter
+from typing import TYPE_CHECKING, TypedDict
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import spa
 from databricks_logs import fetch_databricks_logs
+
+if TYPE_CHECKING:
+    from databricks.sdk import WorkspaceClient
 
 ENV = "prod"
 LIMIT = int(sys.argv[1]) if len(sys.argv) > 1 else 80
@@ -16,65 +27,81 @@ SUMMARY = os.path.join(OUT, "summary.json")
 BUSINESS = ("OlapIngestTaskDatabricks", "DbAccessor", "DatabricksAccessor",
             "DataIngestDatabricks", "JdbcManager", "pipeline_drain", "optimize_table")
 
-def log(m): print(m, flush=True)
 
-def deep_pick(w, job_id):
+class PickedRun(TypedDict):
+    run_id: int
+    start_ms: int
+    end_ms: int | None
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def deep_pick(client: WorkspaceClient, job_id: int) -> PickedRun | None:
     """Most recent run (scanning up to LIMIT, via the auto-paginating iterator
     since the API caps per-page limit at 25) that has a log-bearing cluster."""
-    import itertools
-    gen = w.jobs.list_runs(job_id=job_id, expand_tasks=False)
+    gen = client.jobs.list_runs(job_id=job_id, expand_tasks=False)
     for br in itertools.islice(gen, LIMIT):
         rid = br.run_id
         if br.start_time is None:
             continue
         try:
-            if spa._dbx_run_targets(w, rid):
+            if spa.dbx_run_targets(client, rid):
                 return {"run_id": rid, "start_ms": br.start_time, "end_ms": br.end_time or None}
-        except Exception:
+        except OSError:
             continue
     return None
 
-def main():
-    rows = json.load(open(SUMMARY))
-    w = spa._dbx_client(ENV)
-    todo = [r for r in rows if r["status"] != "ok"]
-    log(f"deep re-check of {len(todo)} non-ok jobs, scanning up to {LIMIT} runs each")
-    for i, row in enumerate(todo, 1):
-        name, jid = row["name"], int(row["job_id"])
-        log(f"[{i}/{len(todo)}] {name}")
+
+def main() -> None:
+    with open(SUMMARY) as summary_file:
+        summary_rows = json.load(summary_file)
+    client = spa.dbx_client(ENV)
+    pending_rows = [summary_row for summary_row in summary_rows if summary_row["status"] != "ok"]
+    log(f"deep re-check of {len(pending_rows)} non-ok jobs, scanning up to {LIMIT} runs each")
+    for position, survey_row in enumerate(pending_rows, 1):
+        job_name, jid = survey_row["job_name"], int(survey_row["job_id"])
+        log(f"[{position}/{len(pending_rows)}] {job_name}")
         try:
-            r = deep_pick(w, jid)
-            if not r:
-                row["status"] = f"no log-bearing run in last {LIMIT}"
-                _save(rows); continue
-            res = spa._dbx_download_run_logs(ENV, r["run_id"])
-            d = res.get("dir")
-            if not d:
-                row["status"] = "empty download"; _save(rows); continue
-            dest = os.path.join(OUT, name)
+            picked = deep_pick(client, jid)
+            if not picked:
+                survey_row["status"] = f"no log-bearing run in last {LIMIT}"
+                _save(summary_rows)
+                continue
+            download = spa.dbx_download_run_logs(ENV, picked["run_id"])
+            log_dir = download.directory
+            if not log_dir:
+                survey_row["status"] = "empty download"
+                _save(summary_rows)
+                continue
+            dest = os.path.join(OUT, job_name)
             shutil.rmtree(dest, ignore_errors=True)
-            shutil.move(d, dest)
+            shutil.move(log_dir, dest)
             ev = fetch_databricks_logs(dest)
-            row.update({
-                "run_id": str(r["run_id"]),
-                "run_window": f'{spa._epoch_ms_to_iso(r["start_ms"])} -> {spa._epoch_ms_to_iso(r.get("end_ms"))}',
-                "bytes": res.get("total_bytes", 0), "files": len(res.get("files") or []),
+            survey_row.update({
+                "run_id": str(picked["run_id"]),
+                "run_window": f'{spa.epoch_ms_to_iso(picked["start_ms"])} -> {spa.epoch_ms_to_iso(picked.get("end_ms"))}',
+                "bytes": download.total_bytes, "files": len(download.files),
                 "events": len(ev),
                 "business_events": sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS)),
                 "phase_events": sum(1 for e in ev if e.level == "PHASE"),
                 "top_loggers": [f"{n}x {lg}" for lg, n in Counter(e.logger for e in ev).most_common(6)],
                 "status": "ok",
             })
-            log(f"    FOUND: {row['bytes']//1024} KB, {row['events']} events, "
-                f"business={row['business_events']} phase={row['phase_events']} run {r['run_id']}")
-        except Exception as exc:
-            row["status"] = f"ERROR: {type(exc).__name__}: {exc}"
-            log(f"    {row['status']}")
-        _save(rows)
+            log(f"    FOUND: {survey_row['bytes']//1024} KB, {survey_row['events']} events, "
+                f"business={survey_row['business_events']} phase={survey_row['phase_events']} run {picked['run_id']}")
+        except (OSError, ValueError, KeyError) as exc:
+            survey_row["status"] = f"ERROR: {type(exc).__name__}: {exc}"
+            log(f"    {survey_row['status']}")
+        _save(summary_rows)
     log("DEEP RE-CHECK DONE")
 
-def _save(rows):
-    json.dump(rows, open(SUMMARY, "w"), indent=2)
+
+def _save(summary_rows: list[dict[str, object]]) -> None:
+    with open(SUMMARY, "w") as summary_file:
+        json.dump(summary_rows, summary_file, indent=2)
+
 
 if __name__ == "__main__":
     main()

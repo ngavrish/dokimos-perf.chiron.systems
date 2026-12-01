@@ -8,14 +8,14 @@ Usage:
     python3 analyze_rp_timings.py "<url1>,<url2>,<url3>"       # Compare 3 launches
     python3 analyze_rp_timings.py "<url1>,<url2>,<url3>,<url4>" # Compare 4 launches
     python3 analyze_rp_timings.py --key "frequency-cap-detail" "<url>"
-    
+
 Example:
     export RP_TOKEN="your_token_here"
     python3 analyze_rp_timings.py "https://ads-report-portal.staging.hulu.com/ui/#ad-apps-automation/launches/all/1527175"
-    
+
     # Compare multiple launches (comma-separated, no spaces):
     python3 analyze_rp_timings.py "https://.../1527175,https://.../1527200,https://.../1527300"
-    
+
     # Group by presence of 'frequency-cap-detail' key in payload:
     python3 analyze_rp_timings.py --key "frequency-cap-detail" "https://.../launches/all/1527175"
 
@@ -30,24 +30,44 @@ Options:
 Opens an HTML report at http://localhost:9999
 """
 
-import sys
-import re
+from __future__ import annotations
+
+import argparse
+import base64
+import http.server
 import json
 import os
-import argparse
+import re
+import secrets
+import socketserver
+import sys
 import time
 import urllib.request
-import http.server
-import socketserver
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone, timedelta
-from statistics import median as _median, quantiles as _quantiles
+from datetime import datetime, timedelta, timezone
+from statistics import median as _median
+from statistics import quantiles as _quantiles
+from typing import TYPE_CHECKING, TypedDict
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
-from typing import Optional
 
-from databricks_logs import fetch_databricks_logs
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from databricks_logs import LogEvent, fetch_databricks_logs
+from http_open import build_request, open_http
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Sequence
+
+try:
+    from .resource_metrics import ResourceSnapshot
+    from .resource_metrics import collect as collect_resources
+except ImportError:
+    from resource_metrics import ResourceSnapshot
+    from resource_metrics import collect as collect_resources
 
 # ---------------------------------------------------------------------------
 # Shared report CSS
@@ -1349,25 +1369,207 @@ body { padding: 16px 18px 32px; }
 """
 
 
-def _percentile(values, pct: float):
+class LogEntry(TypedDict, total=False):
+    message: str
+    time: str
+    itemId: str | int
+
+
+class LogsPage(TypedDict, total=False):
+    totalElements: int
+    totalPages: int
+
+
+class LogsData(TypedDict, total=False):
+    content: list[LogEntry]
+    page: LogsPage
+
+
+Timings = dict[str, list[float]]
+
+
+class LaunchInfo(TypedDict):
+    numeric_id: str
+    uuid: str
+    start_time: int
+    start_time_str: str
+
+
+class SlowRequest(TypedDict):
+    timestamp: str
+    duration: float
+    payload: str
+
+
+class EndpointDetail(TypedDict):
+    durations: list[float]
+    by_payload: defaultdict[str, list[float]]
+    slow_requests: list[SlowRequest]
+
+
+DdCustom = TypedDict("DdCustom", {"duration": float, "http.status_code": int}, total=False)
+
+
+class DdAttributes(TypedDict, total=False):
+    resource_name: str
+    service: str
+    start_timestamp: str
+    trace_id: str
+    custom: DdCustom
+
+
+class DdSpan(TypedDict, total=False):
+    attributes: DdAttributes
+
+
+class DdTrace(TypedDict):
+    trace_id: str
+    resource: str
+    service: str
+    timestamp: str
+    trace_time: datetime
+    duration_s: float
+    status: int
+
+
+class DdTraceWithPayload(DdTrace):
+    payload: str
+
+
+class SlowRequestAt(TypedDict):
+    endpoint: str
+    timestamp: datetime
+    duration: float
+    payload: str
+
+
+class LaunchRunStats(TypedDict):
+    launch_idx: int
+    launch_label: str
+    avg: float | None
+    median: float | None
+    p95: float | None
+    min: float | None
+    max: float | None
+    count: int
+
+
+class EndpointAggregate(TypedDict):
+    all_count: int
+    median_across_all: float
+    avg_across_all: float
+    min_across_all: float
+    max_across_all: float
+    per_launch: list[LaunchRunStats]
+    fastest: LaunchRunStats
+    slowest: LaunchRunStats
+
+
+class LaunchStat(TypedDict):
+    id: str
+    label: str
+    total_logs: int
+    total_requests: int
+    num: int
+
+
+class JsEndpoint(TypedDict):
+    idx: int
+    by_payload: dict[str, dict[int, list[float]]]
+
+
+class JsData(TypedDict):
+    labels: list[str]
+    endpoints: dict[str, JsEndpoint]
+
+
+class TimelineChild(TypedDict):
+    logger: str
+    message: str
+
+
+class _TimelineEventBase(TypedDict):
+    ts_ms: int
+    logger: str
+    level: str
+    message: str
+    approx: bool
+
+
+class TimelineEvent(_TimelineEventBase, total=False):
+    count: int
+    children: list[TimelineChild]
+
+
+class TimelineLaunch(TypedDict):
+    label: str
+    id: str
+    start: int
+    end: int
+
+
+class TimelinePhase(TypedDict):
+    logger: str
+    start: int
+    end: int
+    duration_s: float
+    message: str
+    approx: bool
+
+
+class TimelineSlowRequest(TypedDict):
+    ts_ms: int
+    endpoint: str
+    duration_s: float
+    launch_idx: int
+    payload: str
+    payload_borrowed: bool
+
+
+class TimelineData(TypedDict):
+    rpLaunches: list[TimelineLaunch]
+    dbPhases: list[TimelinePhase]
+    dbEvents: list[TimelineEvent]
+    slowReqs: list[TimelineSlowRequest]
+
+
+class LaunchTiming(TypedDict, total=False):
+    num: int
+    label: str
+    avg: float | None
+    count: int
+    min: float
+    max: float
+
+
+def _parse_rp_timestamp(timestamp_text: str | None) -> datetime | None:
+    if not timestamp_text:
+        return None
+    try:
+        return datetime.fromisoformat(timestamp_text.replace('Z', '+00:00'))
+    except ValueError:
+        return None
+
+
+def _percentile(samples: Sequence[float], pct: float) -> float | None:
     """Return the `pct`-th percentile of `values` (0..100), or None if empty.
 
     Uses statistics.quantiles with the inclusive method when there are enough
     samples. Falls back to a manual interpolation for very small lists where
     quantiles() raises or is unreliable.
     """
-    if not values:
+    if not samples:
         return None
-    if len(values) == 1:
-        return values[0]
+    if len(samples) == 1:
+        return samples[0]
     try:
-        cutpoints = _quantiles(values, n=100, method='inclusive')
+        cutpoints = _quantiles(samples, n=100, method='inclusive')
         # cutpoints[i] is the (i+1)th percentile.
-        idx = max(0, min(98, int(round(pct)) - 1))
+        idx = max(0, min(98, round(pct) - 1))
         return cutpoints[idx]
-    except Exception:
+    except ValueError:
         # Linear interpolation fallback for tiny samples.
-        ordered = sorted(values)
+        ordered = sorted(samples)
         k = (len(ordered) - 1) * (pct / 100.0)
         lo, hi = int(k), min(int(k) + 1, len(ordered) - 1)
         frac = k - lo
@@ -1382,6 +1584,19 @@ _RP_HTTP_TIMEOUT_SECS        = 120
 _RP_FETCH_RETRY_BACKOFF_SECS = 2
 _DD_TRACE_BUFFER_MINUTES     = 5
 _DD_TRACE_FETCH_LIMIT        = 200
+_HTTP_OK_MIN                 = 200
+_HTTP_CLIENT_ERROR_MIN       = 400
+_HTTP_SERVER_ERROR_MIN       = 500
+_SLOW_REQUEST_SECS           = 3.0
+_DIFF_EPSILON_SECS           = 0.001
+_PERCENT                     = 100
+_PAYLOAD_PREVIEW_CHARS       = 100
+_PAYLOAD_PREVIEW_WIDE_CHARS  = 140
+_URL_TAIL_CHARS              = 50
+_BURST_LOGGER_PREVIEW        = 5
+_MIN_COMPARISON_LAUNCHES     = 2
+_MIN_LAUNCHES_FOR_FULL_TAB   = 4
+MAX_LAUNCH_URLS              = 20
 
 TOKEN = os.environ.get("RP_TOKEN", "")
 API_BASE = os.environ.get("RP_API_BASE", "https://ads-report-portal.staging.hulu.com/api/v1/ad-apps-automation/log")
@@ -1398,18 +1613,12 @@ REPORT_PASSWORD = os.environ.get("REPORT_PASSWORD", "abcABC123(1)(1)")
 _PBKDF2_ITERATIONS = 300_000
 
 
-def _encrypt_report_payload(plaintext_bytes: bytes, password: str) -> dict:
+def _encrypt_report_payload(plaintext_bytes: bytes, password: str) -> dict[str, str | int]:
     """AES-256-GCM encrypt `plaintext_bytes` with a key derived from
     `password` via PBKDF2-HMAC-SHA256. Returns a dict with base64-encoded
     salt / iv / ciphertext and the kdf iteration count, ready to embed in
     HTML. Salt and IV are freshly random on every call (never deterministic).
     """
-    import base64
-    import secrets
-    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-
     salt = secrets.token_bytes(16)
     iv = secrets.token_bytes(12)
     kdf = PBKDF2HMAC(
@@ -1446,34 +1655,34 @@ DD_SERVICE = "ifp-service"
 DATABRICKS_LOG_DIR = os.environ.get("DOKIMOS_DATABRICKS_LOG_DIR", "")
 
 
-def fetch_datadog_traces(from_ts: int, to_ts: int, limit: int = 50, min_duration_s: float = 3.0, service_filter: str = None) -> list:
+def fetch_datadog_traces(from_ts: int, to_ts: int, limit: int = 50, min_duration_s: float = 3.0, service_filter: str | None = None) -> list[DdSpan]:
     """
     Fetch traces from Datadog APM for a given time range.
-    
+
     Args:
         from_ts: Start timestamp in milliseconds
         to_ts: End timestamp in milliseconds
         limit: Max number of traces to return
         min_duration_s: Minimum duration in seconds (default 3s)
         service_filter: Optional service name filter (if None, searches all services)
-    
+
     Returns:
         List of trace data
     """
     if not DD_API_KEY or not DD_APP_KEY:
         return []
-    
+
     min_duration_ns = int(min_duration_s * 1_000_000_000)
-    
+
     # Build query - optionally filter by service
     if service_filter:
         query = f"service:{service_filter} @duration:>{min_duration_ns}"
     else:
         query = f"@duration:>{min_duration_ns}"
-    
+
     from_str = datetime.fromtimestamp(from_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     to_str = datetime.fromtimestamp(to_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    
+
     payload = {
         "data": {
             "type": "search_request",
@@ -1488,7 +1697,7 @@ def fetch_datadog_traces(from_ts: int, to_ts: int, limit: int = 50, min_duration
             }
         }
     }
-    
+
     try:
         req = urllib.request.Request(
             "https://disneystreaming.datadoghq.com/api/v2/spans/events/search",
@@ -1500,12 +1709,13 @@ def fetch_datadog_traces(from_ts: int, to_ts: int, limit: int = 50, min_duration
             },
             method="POST"
         )
-        
-        with urllib.request.urlopen(req) as response:
+
+        with open_http(req) as response:
             data = json.loads(response.read().decode())
-            return data.get('data', [])
-    except Exception as e:
-        print(f"  Warning: Datadog API error: {e}")
+            spans: list[DdSpan] = data.get('data', [])
+            return spans
+    except (OSError, ValueError) as error:
+        print(f"  Warning: Datadog API error: {error}")
         return []
 
 
@@ -1517,7 +1727,7 @@ def get_datadog_trace_url(trace_id: str) -> str:
 def extract_launch_id(url: str) -> str:
     """
     Extract launch ID from Report Portal URL.
-    
+
     Supported formats:
       - https://ads-report-portal.staging.hulu.com/ui/#ad-apps-automation/launches/all/1527175
       - https://ads-report-portal.staging.hulu.com/ui/#ad-apps-automation/launches/all/d77db9ee-24cc-40b1-8829-6a5c24f04abe
@@ -1526,57 +1736,54 @@ def extract_launch_id(url: str) -> str:
       - Plain launch ID (numeric or UUID)
     """
     # Handle full Report Portal UI URLs with UUID: /launches/all/uuid
-    match = re.search(r'launches/(?:all/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', url, re.I)
+    match = re.search(r'launches/(?:all/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', url, re.IGNORECASE)
     if match:
         return match.group(1)
-    
+
     # Handle full Report Portal UI URLs with numeric ID: /launches/all/123
     match = re.search(r'launches/(?:all/)?(\d+)', url)
     if match:
         return match.group(1)
-    
+
     # Handle API URLs with launchId parameter (UUID or numeric)
-    match = re.search(r'launchId=([0-9a-f-]+)', url, re.I)
+    match = re.search(r'launchId=([0-9a-f-]+)', url, re.IGNORECASE)
     if match:
         return match.group(1)
-    
+
     # Handle plain launch ID (UUID format)
     uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    if re.match(uuid_pattern, url.strip(), re.I):
+    if re.match(uuid_pattern, url.strip(), re.IGNORECASE):
         return url.strip()
-    
+
     # Handle plain numeric ID
     if url.strip().isdigit():
         return url.strip()
-    
+
     raise ValueError(f"Could not extract launch ID from URL: {url}")
 
 
-def resolve_launch_id(launch_id: str) -> dict:
+def resolve_launch_id(launch_id: str) -> LaunchInfo:
     """Resolve launch ID and fetch launch info including start time.
-    
+
     Returns dict with: numeric_id, uuid, start_time (epoch ms), start_time_str
     """
     api_base = API_BASE.rsplit('/log', 1)[0]  # Remove /log from the end
-    
+
     # Check if it's a UUID
     uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    is_uuid = bool(re.match(uuid_pattern, launch_id, re.I))
-    
-    if is_uuid:
-        url = f"{api_base}/launch/uuid/{launch_id}"
-    else:
-        url = f"{api_base}/launch/{launch_id}"
-    
-    req = urllib.request.Request(url)
+    is_uuid = bool(re.match(uuid_pattern, launch_id, re.IGNORECASE))
+
+    url = f"{api_base}/launch/uuid/{launch_id}" if is_uuid else f"{api_base}/launch/{launch_id}"
+
+    req = build_request(url)
     req.add_header("Authorization", f"Bearer {TOKEN}")
-    
-    with urllib.request.urlopen(req) as response:
+
+    with open_http(req) as response:
         data = json.loads(response.read().decode())
         numeric_id = str(data['id'])
         start_time_raw = data.get('startTime', 0)
         la_tz = ZoneInfo("America/Los_Angeles")
-        
+
         # Handle both ISO string and epoch ms formats
         if isinstance(start_time_raw, str):
             start_dt = datetime.fromisoformat(start_time_raw.replace('Z', '+00:00')).astimezone(la_tz)
@@ -1584,14 +1791,14 @@ def resolve_launch_id(launch_id: str) -> dict:
         else:
             start_time = int(start_time_raw)
             start_dt = datetime.fromtimestamp(start_time / 1000, tz=timezone.utc).astimezone(la_tz)
-        
+
         start_time_str = start_dt.strftime("%m/%d %H:%M")
-        
+
         if is_uuid:
             print(f"  Resolved UUID {launch_id} -> ID {numeric_id}, started {start_time_str}")
         else:
             print(f"  Launch {numeric_id}, started {start_time_str}")
-        
+
         return {
             'numeric_id': numeric_id,
             'uuid': data.get('uuid', launch_id),
@@ -1600,9 +1807,9 @@ def resolve_launch_id(launch_id: str) -> dict:
         }
 
 
-def get_cache_path(launch_id: str, with_responses: bool = False) -> str:
+def get_cache_path(launch_id: str, *, with_responses: bool = False) -> str:
     """Get the cache file path for a launch ID.
-    
+
     Files are named:
     - {launch_id}.json for logs without responses (Duration filter only)
     - {launch_id}_full.json for full logs with responses
@@ -1611,40 +1818,40 @@ def get_cache_path(launch_id: str, with_responses: bool = False) -> str:
     return os.path.join(LOGS_DIR, f"{launch_id}{suffix}.json")
 
 
-def load_logs_from_cache(launch_id: str, with_responses: bool = False) -> Optional[dict]:
+def load_logs_from_cache(launch_id: str, *, with_responses: bool = False) -> LogsData | None:
     """Load logs from cache if available."""
-    cache_path = get_cache_path(launch_id, with_responses)
+    cache_path = get_cache_path(launch_id, with_responses=with_responses)
     if os.path.exists(cache_path):
         try:
-            with open(cache_path, 'r') as f:
-                data = json.load(f)
-                print(f"  Loaded {len(data.get('content', []))} logs from cache ({os.path.basename(cache_path)})")
-                return data
-        except Exception as e:
-            print(f"  Warning: Failed to load cache: {e}")
+            with open(cache_path) as cache_file:
+                cached_logs: LogsData = json.load(cache_file)
+                print(f"  Loaded {len(cached_logs.get('content', []))} logs from cache ({os.path.basename(cache_path)})")
+                return cached_logs
+        except (OSError, ValueError) as error:
+            print(f"  Warning: Failed to load cache: {error}")
     return None
 
 
-def save_logs_to_cache(launch_id: str, logs_data: dict, with_responses: bool = False) -> None:
+def save_logs_to_cache(launch_id: str, logs_data: LogsData, *, with_responses: bool = False) -> None:
     """Save logs to cache file."""
     os.makedirs(LOGS_DIR, exist_ok=True)
-    cache_path = get_cache_path(launch_id, with_responses)
+    cache_path = get_cache_path(launch_id, with_responses=with_responses)
     try:
         with open(cache_path, 'w') as f:
             json.dump(logs_data, f)
         print(f"  Saved logs to cache: {cache_path}")
-    except Exception as e:
-        print(f"  Warning: Failed to save cache: {e}")
+    except (OSError, TypeError, ValueError) as error:
+        print(f"  Warning: Failed to save cache: {error}")
 
 
-def fetch_logs_with_cache(launch_id: str, max_retries: int = 3, with_responses: bool = False) -> dict:
+def fetch_logs_with_cache(launch_id: str, max_retries: int = 3, *, with_responses: bool = False) -> LogsData:
     """Fetch logs from cache or Report Portal API."""
-    cached = load_logs_from_cache(launch_id, with_responses)
+    cached = load_logs_from_cache(launch_id, with_responses=with_responses)
     if cached:
         return cached
-    
-    logs = fetch_logs(launch_id, max_retries, with_responses)
-    save_logs_to_cache(launch_id, logs, with_responses)
+
+    logs = fetch_logs(launch_id, max_retries, with_responses=with_responses)
+    save_logs_to_cache(launch_id, logs, with_responses=with_responses)
     return logs
 
 
@@ -1653,21 +1860,21 @@ def get_dd_cache_path(launch_id: str) -> str:
     return os.path.join(LOGS_DIR, f"{launch_id}_dd.json")
 
 
-def load_dd_traces_from_cache(launch_id: str) -> Optional[list]:
+def load_dd_traces_from_cache(launch_id: str) -> list[DdSpan] | None:
     """Load Datadog traces from cache if available."""
     cache_path = get_dd_cache_path(launch_id)
     if os.path.exists(cache_path):
         try:
-            with open(cache_path, 'r') as f:
-                data = json.load(f)
-                print(f"    Loaded {len(data)} DD traces from cache ({os.path.basename(cache_path)})")
-                return data
-        except Exception as e:
-            print(f"    Warning: Failed to load DD cache: {e}")
+            with open(cache_path) as cache_file:
+                spans: list[DdSpan] = json.load(cache_file)
+                print(f"    Loaded {len(spans)} DD traces from cache ({os.path.basename(cache_path)})")
+                return spans
+        except (OSError, ValueError) as error:
+            print(f"    Warning: Failed to load DD cache: {error}")
     return None
 
 
-def save_dd_traces_to_cache(launch_id: str, traces: list) -> None:
+def save_dd_traces_to_cache(launch_id: str, traces: list[DdSpan]) -> None:
     """Save Datadog traces to cache file."""
     os.makedirs(LOGS_DIR, exist_ok=True)
     cache_path = get_dd_cache_path(launch_id)
@@ -1675,43 +1882,43 @@ def save_dd_traces_to_cache(launch_id: str, traces: list) -> None:
         with open(cache_path, 'w') as f:
             json.dump(traces, f)
         print(f"    Saved {len(traces)} DD traces to cache: {os.path.basename(cache_path)}")
-    except Exception as e:
-        print(f"    Warning: Failed to save DD cache: {e}")
+    except (OSError, TypeError, ValueError) as error:
+        print(f"    Warning: Failed to save DD cache: {error}")
 
 
-def fetch_dd_traces_with_cache(launch_id: str, from_ts: int, to_ts: int, limit: int = 200, min_duration_s: float = 3.0) -> list:
+def fetch_dd_traces_with_cache(launch_id: str, from_ts: int, to_ts: int, limit: int = 200, min_duration_s: float = 3.0) -> list[DdSpan]:
     """Fetch Datadog traces from cache or API."""
     cached = load_dd_traces_from_cache(launch_id)
     if cached is not None:
         return cached
-    
+
     traces = fetch_datadog_traces(from_ts, to_ts, limit=limit, min_duration_s=min_duration_s, service_filter=None)
     save_dd_traces_to_cache(launch_id, traces)
     return traces
 
 
-def fetch_logs(launch_id: str, max_retries: int = 3, with_responses: bool = False) -> dict:
+def fetch_logs(launch_id: str, max_retries: int = 3, *, with_responses: bool = False) -> LogsData:
     """Fetch logs from Report Portal API with retry logic and pagination."""
     if with_responses:
         base_url = f"{API_BASE}?filter.eq.launchId={launch_id}"
     else:
         base_url = f"{API_BASE}?filter.eq.launchId={launch_id}&filter.cnt.message=Duration"
-    
+
     all_content = []
     page = 1
     page_size = _RP_LOG_PAGE_SIZE
     total_pages = 1
     total_elements = 0
-    
+
     while page <= total_pages:
         url = f"{base_url}&page.size={page_size}&page.page={page}"
-        
+
         for attempt in range(max_retries):
             try:
-                req = urllib.request.Request(url)
+                req = build_request(url)
                 req.add_header("Authorization", f"Bearer {TOKEN}")
-                
-                with urllib.request.urlopen(req, timeout=_RP_HTTP_TIMEOUT_SECS) as response:
+
+                with open_http(req, timeout=_RP_HTTP_TIMEOUT_SECS) as response:
                     data = json.loads(response.read().decode())
                     all_content.extend(data.get('content', []))
                     total_pages = data.get('page', {}).get('totalPages', 1)
@@ -1727,17 +1934,17 @@ def fetch_logs(launch_id: str, max_retries: int = 3, with_responses: bool = Fals
                     time.sleep(_RP_FETCH_RETRY_BACKOFF_SECS)
                 else:
                     raise
-        
+
         page += 1
-    
+
     print(f"  Fetched {len(all_content)} logs")
     return {'content': all_content, 'page': {'totalElements': len(all_content)}}
 
 
-def analyze_timings(logs_data: dict, payload_key: str = None) -> dict:
+def analyze_timings(logs_data: LogsData, payload_key: str | None = None) -> Timings:
     """
     Extract endpoint timings from logs.
-    
+
     If payload_key is specified:
     - Groups endpoints by URL + presence of key in payload
     - Filters out 4xx error responses
@@ -1745,18 +1952,18 @@ def analyze_timings(logs_data: dict, payload_key: str = None) -> dict:
     """
     if payload_key:
         return _analyze_timings_with_key(logs_data, payload_key)
-    
+
     endpoint_timings = defaultdict(list)
-    
+
     for log in logs_data.get('content', []):
         message = log.get('message', '')
-        
+
         # Try REQUEST: format first (most common)
         if message.startswith('REQUEST:'):
             method_match = re.search(r'Method:\s*(POST|GET|PUT|DELETE|PATCH)', message)
             url_match = re.search(r'URL:\s*(\S+)', message)
             duration_match = re.search(r'Duration:\s*([0-9.]+)s', message)
-            
+
             if method_match and url_match and duration_match:
                 method = method_match.group(1)
                 url = url_match.group(1)
@@ -1764,7 +1971,7 @@ def analyze_timings(logs_data: dict, payload_key: str = None) -> dict:
                 endpoint = f'{method} {url}'
                 endpoint_timings[endpoint].append(duration)
             continue
-        
+
         # Fallback: numbered format "1. POST http://..."
         lines = message.split('\n')
         for i, line in enumerate(lines):
@@ -1773,54 +1980,54 @@ def analyze_timings(logs_data: dict, payload_key: str = None) -> dict:
                 method = endpoint_match.group(1)
                 url = endpoint_match.group(2).strip()
                 endpoint = f'{method} {url}'
-                
+
                 if i + 1 < len(lines):
                     duration_match = re.search(r'Duration:\s+([0-9.]+)s', lines[i + 1])
                     if duration_match:
                         duration = float(duration_match.group(1))
                         endpoint_timings[endpoint].append(duration)
-    
+
     return endpoint_timings
 
 
-def _analyze_timings_with_key(logs_data: dict, payload_key: str) -> dict:
+def _analyze_timings_with_key(logs_data: LogsData, payload_key: str) -> Timings:
     """
     Analyze timings with payload key grouping and 4xx filtering.
-    
+
     Groups by: endpoint URL + whether payload contains the specified key.
     Filters out: requests that resulted in 4xx status codes.
     """
     endpoint_timings = defaultdict(list)
-    
+
     # Group logs by itemId to correlate REQUEST/RESPONSE
     logs_by_item = defaultdict(list)
     for log in logs_data.get('content', []):
         item_id = log.get('itemId')
         if item_id:
             logs_by_item[item_id].append(log)
-    
+
     # Process each item's logs
-    for item_id, logs in logs_by_item.items():
+    for logs in logs_by_item.values():
         # Find REQUEST logs with Duration
         for log in logs:
             message = log.get('message', '')
-            
+
             if not message.startswith('REQUEST:'):
                 continue
-            
+
             # Parse REQUEST log
             method_match = re.search(r'Method:\s*(POST|GET|PUT|DELETE|PATCH)', message)
             url_match = re.search(r'URL:\s*(\S+)', message)
             payload_match = re.search(r'Payload:\s*(\{.*\})', message, re.DOTALL)
             duration_match = re.search(r'Duration:\s*([0-9.]+)s', message)
-            
+
             if not (method_match and url_match and duration_match):
                 continue
-            
+
             method = method_match.group(1)
             url = url_match.group(1)
             duration = float(duration_match.group(1))
-            
+
             # Check for key in payload
             has_key = False
             if payload_match:
@@ -1829,7 +2036,7 @@ def _analyze_timings_with_key(logs_data: dict, payload_key: str) -> dict:
                     has_key = _check_key_in_payload(payload, payload_key)
                 except json.JSONDecodeError:
                     pass
-            
+
             # Find corresponding RESPONSE to check status
             response_status = None
             for resp_log in logs:
@@ -1839,44 +2046,45 @@ def _analyze_timings_with_key(logs_data: dict, payload_key: str) -> dict:
                     if status_match:
                         response_status = int(status_match.group(1))
                         break
-            
+
             # Filter out 4xx errors
-            if response_status and 400 <= response_status < 500:
+            if response_status and _HTTP_CLIENT_ERROR_MIN <= response_status < _HTTP_SERVER_ERROR_MIN:
                 continue
-            
+
             # Create endpoint key with key presence indicator
             key_indicator = f" [with {payload_key}]" if has_key else f" [without {payload_key}]"
             endpoint = f'{method} {url}{key_indicator}'
             endpoint_timings[endpoint].append(duration)
-    
+
     return endpoint_timings
 
 
-def _check_key_in_payload(payload: dict, key: str) -> bool:
+def _check_key_in_payload(payload: dict[str, object], dotted_key: str) -> bool:
     """Check if key exists in payload (supports nested keys with dot notation)."""
-    if '.' in key:
-        parts = key.split('.', 1)
-        if parts[0] in payload and isinstance(payload[parts[0]], dict):
-            return _check_key_in_payload(payload[parts[0]], parts[1])
+    if '.' in dotted_key:
+        key_parts = dotted_key.split('.', 1)
+        nested = payload.get(key_parts[0])
+        if isinstance(nested, dict):
+            return _check_key_in_payload(nested, key_parts[1])
         return False
-    return key in payload
+    return dotted_key in payload
 
 
-def _normalize_payload(payload: dict) -> str:
+def _normalize_payload(payload: dict[str, object]) -> str:
     """Create a normalized string representation of payload for grouping."""
     if not payload:
         return "(empty)"
     try:
         # Sort keys and create a compact representation
         return json.dumps(payload, sort_keys=True, separators=(',', ':'))
-    except Exception:
+    except (TypeError, ValueError):
         return str(payload)
 
 
-def analyze_timings_detailed(logs_data: dict) -> dict:
+def analyze_timings_detailed(logs_data: LogsData) -> defaultdict[str, EndpointDetail]:
     """
     Extract endpoint timings with detailed payload breakdown.
-    
+
     Returns dict with structure:
     {
         'endpoint': {
@@ -1888,25 +2096,26 @@ def analyze_timings_detailed(logs_data: dict) -> dict:
         }
     }
     """
-    endpoint_data = defaultdict(lambda: {'durations': [], 'by_payload': defaultdict(list), 'slow_requests': []})
-    
+    endpoint_data: defaultdict[str, EndpointDetail] = defaultdict(
+        lambda: {'durations': [], 'by_payload': defaultdict(list), 'slow_requests': []})
+
     for log in logs_data.get('content', []):
         message = log.get('message', '')
         log_time = log.get('time', '')  # ISO format timestamp from Report Portal
-        
+
         # Try REQUEST: format first (most common)
         if message.startswith('REQUEST:'):
             method_match = re.search(r'Method:\s*(POST|GET|PUT|DELETE|PATCH)', message)
             url_match = re.search(r'URL:\s*(\S+)', message)
             duration_match = re.search(r'Duration:\s*([0-9.]+)s', message)
             payload_match = re.search(r'Payload:\s*(\{.*\})', message, re.DOTALL)
-            
+
             if method_match and url_match and duration_match:
                 method = method_match.group(1)
                 url = url_match.group(1)
                 duration = float(duration_match.group(1))
                 endpoint = f'{method} {url}'
-                
+
                 # Extract and normalize payload
                 payload_str = "(no payload)"
                 if payload_match:
@@ -1915,22 +2124,22 @@ def analyze_timings_detailed(logs_data: dict) -> dict:
                         payload_str = _normalize_payload(payload)
                     except json.JSONDecodeError:
                         payload_str = "(invalid json)"
-                
+
                 endpoint_data[endpoint]['durations'].append(duration)
                 endpoint_data[endpoint]['by_payload'][payload_str].append(duration)
-                
+
                 # Track slow requests (> 3s) with their timestamps for Datadog
                 # lookup and the Timeline-tab detail panel. Cap at 32 KB so
                 # huge payloads can't blow up memory but real-world JSON
                 # request bodies fit comfortably.
-                if duration > 3.0 and log_time:
+                if duration > _SLOW_REQUEST_SECS and log_time:
                     endpoint_data[endpoint]['slow_requests'].append({
                         'timestamp': log_time,
                         'duration': duration,
                         'payload': payload_str[:32768]
                     })
             continue
-        
+
         # Fallback: numbered format "1. POST http://..."
         lines = message.split('\n')
         for i, line in enumerate(lines):
@@ -1939,26 +2148,26 @@ def analyze_timings_detailed(logs_data: dict) -> dict:
                 method = endpoint_match.group(1)
                 url = endpoint_match.group(2).strip()
                 endpoint = f'{method} {url}'
-                
+
                 if i + 1 < len(lines):
                     duration_match = re.search(r'Duration:\s+([0-9.]+)s', lines[i + 1])
                     if duration_match:
                         duration = float(duration_match.group(1))
                         endpoint_data[endpoint]['durations'].append(duration)
                         endpoint_data[endpoint]['by_payload']["(no payload)"].append(duration)
-                        
+
                         # Track slow requests
-                        if duration > 3.0 and log_time:
+                        if duration > _SLOW_REQUEST_SECS and log_time:
                             endpoint_data[endpoint]['slow_requests'].append({
                                 'timestamp': log_time,
                                 'duration': duration,
                                 'payload': "(no payload)"
                             })
-    
+
     return endpoint_data
 
 
-def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, payload_key: str = None, report_password: Optional[str] = None) -> str:
+def generate_html(launch_id: str, logs_data: LogsData, endpoint_timings: Timings, payload_key: str | None = None, report_password: str | None = None) -> str:
     """Generate HTML report.
 
     When ``report_password`` is non-empty (or the module-level
@@ -1979,7 +2188,7 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
     # shows the timestamp in EST.
     generated_at = _now_la.strftime("%Y-%m-%d %H:%M:%S")
     generated_at_iso = _now_la.isoformat(timespec="seconds")
-    
+
     rows = []
     for endpoint in sorted(endpoint_timings.keys()):
         durations = endpoint_timings[endpoint]
@@ -1987,10 +2196,10 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
         min_duration = min(durations)
         max_duration = max(durations)
         count = len(durations)
-        
+
         method = endpoint.split()[0]
         method_class = method.lower()
-        
+
         # Handle key indicator in endpoint name
         endpoint_url = endpoint.split(' ', 1)[1]
         key_badge = ""
@@ -2001,7 +2210,7 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
             elif f"[without {payload_key}]" in endpoint_url:
                 key_badge = f'<span class="key-badge without-key">without {payload_key}</span>'
                 endpoint_url = endpoint_url.replace(f" [without {payload_key}]", "")
-        
+
         rows.append(f"""
             <tr>
                 <td><span class="method {method_class}">{method}</span></td>
@@ -2012,7 +2221,7 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
                 <td class="number">{max_duration:.3f}s</td>
             </tr>
         """)
-    
+
     filter_info_html = (
         f'<div class="filter-info">Grouped by presence of "<strong>{payload_key}</strong>" '
         f'in request payload | 4xx errors excluded</div>'
@@ -2094,7 +2303,7 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
         body_locked_class = ''
         auth_overlay_html = ''
 
-    html = f"""<!DOCTYPE html>
+    return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -2243,12 +2452,11 @@ def generate_html(launch_id: str, logs_data: dict, endpoint_timings: dict, paylo
     </script>
 </body>
 </html>"""
-    return html
 
 
-def generate_comparison_html(launch1_id: str, launch2_id: str, 
-                              logs1: dict, logs2: dict,
-                              timings1: dict, timings2: dict) -> str:
+def generate_comparison_html(launch1_id: str, launch2_id: str,
+                              logs1: LogsData, logs2: LogsData,
+                              *, timings1: Timings, timings2: Timings) -> str:
     """Generate HTML comparison report for two launches."""
     la_tz = ZoneInfo("America/Los_Angeles")
     _now_la = datetime.now(la_tz)
@@ -2256,23 +2464,23 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
     generated_at_iso = _now_la.isoformat(timespec="seconds")
     total_logs1 = logs1.get('page', {}).get('totalElements', 0)
     total_logs2 = logs2.get('page', {}).get('totalElements', 0)
-    
+
     all_endpoints = sorted(set(timings1.keys()) | set(timings2.keys()))
-    
+
     rows = []
     for endpoint in all_endpoints:
         d1 = timings1.get(endpoint, [])
         d2 = timings2.get(endpoint, [])
-        
+
         avg1 = sum(d1) / len(d1) if d1 else None
         avg2 = sum(d2) / len(d2) if d2 else None
         count1 = len(d1)
         count2 = len(d2)
-        
+
         method = endpoint.split()[0]
         method_class = method.lower()
         url = endpoint.split(' ', 1)[1]
-        
+
         # Calculate difference
         if avg1 is not None and avg2 is not None:
             diff = avg2 - avg1
@@ -2289,10 +2497,10 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
         else:
             diff_class = "na"
             diff_text = "N/A"
-        
+
         avg1_str = f"{avg1:.3f}s" if avg1 is not None else "-"
         avg2_str = f"{avg2:.3f}s" if avg2 is not None else "-"
-        
+
         rows.append(f"""
             <tr>
                 <td><span class="method {method_class}">{method}</span></td>
@@ -2304,8 +2512,8 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
                 <td class="number diff {diff_class}">{diff_text}</td>
             </tr>
         """)
-    
-    html = f"""<!DOCTYPE html>
+
+    return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -2322,7 +2530,7 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
             <span>|</span>
             <span>Generated: <time datetime="{generated_at_iso}" data-localize="datetime">{generated_at}</time></span>
         </div>
-        
+
         <div class="stats">
             <div class="stat-card">
                 <h3>Launch 1 Logs</h3>
@@ -2339,12 +2547,12 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
                 <div class="value">{len(all_endpoints)}</div>
             </div>
         </div>
-        
+
         <div class="legend">
             <div class="legend-item"><span class="legend-dot better"></span> Faster in Launch 2</div>
             <div class="legend-item"><span class="legend-dot worse"></span> Slower in Launch 2</div>
         </div>
-        
+
         <table>
             <thead>
                 <tr>
@@ -2361,61 +2569,60 @@ def generate_comparison_html(launch1_id: str, launch2_id: str,
                 {''.join(rows) if rows else '<tr><td colspan="7" style="text-align:center;padding:40px;">No timing data found</td></tr>'}
             </tbody>
         </table>
-        
+
         <footer>
             Report Portal Timing Comparison Tool
         </footer>
     </div>
 </body>
 </html>"""
-    return html
 
 
 def print_comparison(launch1_id: str, launch2_id: str,
-                     logs1: dict, logs2: dict,
-                     timings1: dict, timings2: dict):
+                     logs1: LogsData, logs2: LogsData,
+                     *, timings1: Timings, timings2: Timings) -> None:
     """Print comparison report to console."""
     total1 = logs1.get('page', {}).get('totalElements', 0)
     total2 = logs2.get('page', {}).get('totalElements', 0)
-    
+
     print(f'Launch 1 ({launch1_id}): {total1} logs')
     print(f'Launch 2 ({launch2_id}): {total2} logs\n')
-    
+
     print('=' * 100)
     print('TIMING COMPARISON')
     print('=' * 100)
     print()
-    
+
     all_endpoints = sorted(set(timings1.keys()) | set(timings2.keys()))
-    
+
     for endpoint in all_endpoints:
         d1 = timings1.get(endpoint, [])
         d2 = timings2.get(endpoint, [])
-        
+
         avg1 = sum(d1) / len(d1) if d1 else None
         avg2 = sum(d2) / len(d2) if d2 else None
-        
+
         print(f'Endpoint: {endpoint}')
         print(f'  Launch 1: {f"{avg1:.3f}s" if avg1 else "N/A"} ({len(d1)} calls)')
         print(f'  Launch 2: {f"{avg2:.3f}s" if avg2 else "N/A"} ({len(d2)} calls)')
-        
+
         if avg1 and avg2:
             diff = avg2 - avg1
             diff_pct = (diff / avg1 * 100) if avg1 > 0 else 0
             indicator = "SLOWER" if diff > 0 else "FASTER" if diff < 0 else "SAME"
             print(f'  Diff: {diff:+.3f}s ({diff_pct:+.1f}%) - {indicator}')
         print()
-    
+
     print('=' * 100)
     print(f'Total endpoints compared: {len(all_endpoints)}')
     print('=' * 100)
 
 
-def print_report(launch_id: str, logs_data: dict, endpoint_timings: dict, payload_key: str = None):
+def print_report(launch_id: str, logs_data: LogsData, endpoint_timings: Timings, payload_key: str | None = None) -> None:
     """Print the timing analysis report to console."""
     total_logs = logs_data.get('page', {}).get('totalElements', 0)
     print(f'Processing {total_logs} logs...\n')
-    
+
     print('=' * 80)
     print('ENDPOINT RESPONSE TIME ANALYSIS')
     print(f'Launch ID: {launch_id}')
@@ -2424,49 +2631,49 @@ def print_report(launch_id: str, logs_data: dict, endpoint_timings: dict, payloa
         print('Filter: 4xx errors excluded')
     print('=' * 80)
     print()
-    
+
     if not endpoint_timings:
         print('No timing data found in logs.')
         return
-    
+
     for endpoint in sorted(endpoint_timings.keys()):
         durations = endpoint_timings[endpoint]
         avg_duration = sum(durations) / len(durations)
         min_duration = min(durations)
         max_duration = max(durations)
         count = len(durations)
-        
+
         print(f'Endpoint: {endpoint}')
         print(f'  Count: {count}')
         print(f'  Average: {avg_duration:.3f}s')
         print(f'  Min: {min_duration:.3f}s')
         print(f'  Max: {max_duration:.3f}s')
         print()
-    
+
     print('=' * 80)
     print(f'Total unique endpoints: {len(endpoint_timings)}')
     print('=' * 80)
 
 
-def print_multi_comparison(launch_labels: list, logs_list: list, timings_list: list):
+def print_multi_comparison(launch_labels: list[str], logs_list: list[LogsData], timings_list: list[Timings]) -> None:
     """Print multi-launch comparison report to console."""
     n = len(launch_labels)
-    
+
     for label, logs in zip(launch_labels, logs_list):
         total = logs.get('page', {}).get('totalElements', 0)
         print(f'{label}: {total} logs')
     print()
-    
+
     print('=' * 100)
     print(f'TIMING COMPARISON ({n} LAUNCHES) - Sorted oldest to newest')
     print('=' * 100)
     print()
-    
-    all_endpoints = set()
+
+    endpoint_names: set[str] = set()
     for timings in timings_list:
-        all_endpoints.update(timings.keys())
-    all_endpoints = sorted(all_endpoints)
-    
+        endpoint_names.update(timings.keys())
+    all_endpoints = sorted(endpoint_names)
+
     for endpoint in all_endpoints:
         print(f'Endpoint: {endpoint}')
         for label, timings in zip(launch_labels, timings_list):
@@ -2479,13 +2686,13 @@ def print_multi_comparison(launch_labels: list, logs_list: list, timings_list: l
             else:
                 print(f'  {label}: N/A')
         print()
-    
+
     print('=' * 100)
     print(f'Total endpoints compared: {len(all_endpoints)}')
     print('=' * 100)
 
 
-def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings_list: list, detailed_timings_list: list = None, launch_timestamps: list = None, launch_ids: list = None, report_password: Optional[str] = None, databricks_events: list = None) -> str:
+def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[LogsData], timings_list: list[Timings], detailed_timings_list: list[defaultdict[str, EndpointDetail]] | None = None, *, launch_timestamps: list[str] | None = None, launch_ids: list[str] | None = None, report_password: str | None = None, databricks_events: list[LogEvent] | None = None) -> str:
     """Generate HTML comparison report for multiple launches.
 
     When ``len(launch_labels) >= 4`` the report renders as four tabs:
@@ -2501,65 +2708,62 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
     generated_at = _now_la.strftime("%Y-%m-%d %H:%M:%S")
     generated_at_iso = _now_la.isoformat(timespec="seconds")
     n = len(launch_labels)
-    
+
     # Fetch Datadog traces for slow requests if API keys are available
     dd_enabled = bool(DD_API_KEY and DD_APP_KEY)
     # Structure: endpoint -> launch_idx -> list of traces
-    dd_traces_by_endpoint_launch = defaultdict(lambda: defaultdict(list))
-    all_dd_traces = []  # Store all traces for filtering
-    
+    dd_traces_by_endpoint_launch: defaultdict[str, defaultdict[int, list[DdTraceWithPayload]]] = defaultdict(lambda: defaultdict(list))
+    all_dd_traces: list[DdTrace] = []
+
     if dd_enabled and detailed_timings_list:
         print("Fetching Datadog traces for slow requests (> 3s)...")
-        
+
         # Find the time range covering all slow requests and collect slow request info per launch
-        all_timestamps = []
-        slow_requests_by_launch = defaultdict(list)  # launch_idx -> list of {endpoint, timestamp, duration, payload}
-        
+        all_timestamps: list[datetime] = []
+        slow_requests_by_launch: defaultdict[int, list[SlowRequestAt]] = defaultdict(list)
+
         for launch_idx, detailed in enumerate(detailed_timings_list):
             for endpoint, data in detailed.items():
                 for slow_req in data.get('slow_requests', []):
-                    if slow_req.get('timestamp'):
-                        try:
-                            ts = datetime.fromisoformat(slow_req['timestamp'].replace('Z', '+00:00'))
-                            all_timestamps.append(ts)
-                            slow_requests_by_launch[launch_idx].append({
-                                'endpoint': endpoint,
-                                'timestamp': ts,
-                                'duration': slow_req['duration'],
-                                'payload': slow_req.get('payload', '')
-                            })
-                        except Exception:
-                            pass
-        
+                    slow_time = _parse_rp_timestamp(slow_req.get('timestamp'))
+                    if slow_time is not None:
+                        all_timestamps.append(slow_time)
+                        slow_requests_by_launch[launch_idx].append({
+                            'endpoint': endpoint,
+                            'timestamp': slow_time,
+                            'duration': slow_req['duration'],
+                            'payload': slow_req.get('payload', '')
+                        })
+
         # Calculate time ranges for each launch
-        launch_time_ranges = {}  # launch_idx -> (min_time, max_time)
+        launch_time_ranges: dict[int, tuple[datetime, datetime]] = {}
         for launch_idx, slow_reqs in slow_requests_by_launch.items():
             if slow_reqs:
                 times = [sr['timestamp'] for sr in slow_reqs]
                 launch_time_ranges[launch_idx] = (min(times), max(times))
-        
+
         # Print launch time ranges for debugging (in LA time)
         la_tz = ZoneInfo("America/Los_Angeles")
         for idx, (start, end) in sorted(launch_time_ranges.items()):
             start_la = start.astimezone(la_tz)
             end_la = end.astimezone(la_tz)
             print(f"  Launch {idx+1} time range: {start_la.strftime('%m/%d %H:%M')} to {end_la.strftime('%m/%d %H:%M')}")
-        
+
         # Query Datadog SEPARATELY for each launch's time range
-        resources_found = set()
-        services_found = set()
-        resource_by_launch = {}
-        all_endpoints = set().union(*[set(t.keys()) for t in timings_list])
-        
+        resources_found: set[str] = set()
+        services_found: set[str] = set()
+        resource_by_launch: dict[int, ResourceSnapshot] = {}
+        matchable_endpoints: set[str] = set().union(*[set(launch_timings.keys()) for launch_timings in timings_list])
+
         for launch_idx, (range_start, range_end) in sorted(launch_time_ranges.items()):
             # Add buffer around the launch time range
             buffer = timedelta(minutes=_DD_TRACE_BUFFER_MINUTES)
             from_ts = int((range_start - buffer).timestamp() * 1000)
             to_ts = int((range_end + buffer).timestamp() * 1000)
-            
+
             # Get launch ID for caching
             launch_id_for_cache = launch_ids[launch_idx] if launch_ids else str(launch_idx + 1)
-            
+
             print(f"  Querying Datadog for Launch {launch_idx+1}...")
             dd_traces = fetch_dd_traces_with_cache(launch_id_for_cache, from_ts, to_ts, limit=_DD_TRACE_FETCH_LIMIT, min_duration_s=3.0)
             print(f"    Found {len(dd_traces)} traces for Launch {launch_idx+1}")
@@ -2570,25 +2774,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             # Failure here must not cost the launch its traces - the report is still
             # useful without the lanes.
             try:
-                # The directory is named dokimos-perf.chiron.systems on disk while the
-                # package answers to rp_perf_report, so neither import form works
-                # everywhere: prefer the relative one, fall back to the package name,
-                # and finally load the sibling file by path.
-                try:
-                    from .resource_metrics import collect as _collect_resources
-                except ImportError:
-                    try:
-                        from rp_perf_report.resource_metrics import collect as _collect_resources
-                    except ImportError:
-                        import importlib.util as _ilu
-                        _spec = _ilu.spec_from_file_location(
-                            "_resource_metrics",
-                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "resource_metrics.py"),
-                        )
-                        _mod = _ilu.module_from_spec(_spec)
-                        _spec.loader.exec_module(_mod)
-                        _collect_resources = _mod.collect
-                resource_by_launch[launch_idx] = _collect_resources(
+                resource_by_launch[launch_idx] = collect_resources(
                     from_ts=from_ts // 1000, to_ts=to_ts // 1000
                 )
                 _lanes = sum(
@@ -2598,28 +2784,28 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     if not label.startswith("_") and pts
                 )
                 print(f"    Collected {_lanes} resource lane(s) for Launch {launch_idx+1}")
-            except Exception as _exc:
+            except (OSError, ValueError, RuntimeError) as _exc:
                 print(f"    Resource metrics unavailable for Launch {launch_idx+1}: {_exc}")
-            
+
             for trace in dd_traces:
                 attrs = trace.get('attributes', {})
                 resource = attrs.get('resource_name', '')
                 service = attrs.get('service', '')
                 trace_ts_str = attrs.get('start_timestamp', '')
                 duration_ns = attrs.get('custom', {}).get('duration', 0)
-                
+
                 if resource:
                     resources_found.add(resource)
                 if service:
                     services_found.add(service)
-                
+
                 if trace_ts_str and resource:
                     try:
                         trace_time = datetime.fromisoformat(trace_ts_str.replace('Z', '+00:00'))
                     except (ValueError, TypeError):
                         continue
-                    
-                    trace_info = {
+
+                    trace_info: DdTrace = {
                         'trace_id': attrs.get('trace_id', ''),
                         'resource': resource,
                         'service': service,
@@ -2629,58 +2815,56 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         'status': attrs.get('custom', {}).get('http.status_code', 200)
                     }
                     all_dd_traces.append(trace_info)
-                    
+
                     # Extract path from resource for matching
                     resource_path = resource.split(' ', 1)[-1] if ' ' in resource else resource
-                    
+
                     # Match to endpoints
-                    for endpoint in all_endpoints:
+                    for endpoint in matchable_endpoints:
                         # Extract path from endpoint URL for matching
                         endpoint_url = endpoint.split(' ', 1)[-1] if ' ' in endpoint else endpoint
                         try:
-                            from urllib.parse import urlparse
                             endpoint_path = urlparse(endpoint_url).path
-                        except Exception:
+                        except ValueError:
                             endpoint_path = endpoint_url
-                        
+
                         # Match if resource path matches endpoint path
                         if resource_path == endpoint_path or endpoint_path.endswith(resource_path) or resource_path in endpoint:
                             # Find matching payload from slow requests for this launch
                             payload = ''
-                            for slow_req in slow_requests_by_launch.get(launch_idx, []):
-                                if slow_req['endpoint'] == endpoint:
-                                    payload = slow_req.get('payload', '')
+                            for slow_request_at in slow_requests_by_launch.get(launch_idx, []):
+                                if slow_request_at['endpoint'] == endpoint:
+                                    payload = slow_request_at.get('payload', '')
                                     break
-                            
-                            trace_with_payload = trace_info.copy()
-                            trace_with_payload['payload'] = payload
+
+                            trace_with_payload: DdTraceWithPayload = {**trace_info, 'payload': payload}
                             dd_traces_by_endpoint_launch[endpoint][launch_idx].append(trace_with_payload)
-        
+
         # Print debug info
         print(f"  Services found: {', '.join(sorted(services_found)[:10])}")
         print(f"  Sample resources: {', '.join(list(resources_found)[:5])}")
-        
-        for ep, launch_traces in dd_traces_by_endpoint_launch.items():
-            total = sum(len(t) for t in launch_traces.values())
+
+        for endpoint_name, ep_launch_traces in dd_traces_by_endpoint_launch.items():
+            total = sum(len(launch_traces_list) for launch_traces_list in ep_launch_traces.values())
             if total:
                 # Show breakdown by launch
-                breakdown = [f"L{idx+1}:{len(traces)}" for idx, traces in sorted(launch_traces.items())]
-                print(f"  {ep[:55]}... -> {total} traces ({', '.join(breakdown)})")
-    
+                breakdown = [f"L{idx+1}:{len(traces)}" for idx, traces in sorted(ep_launch_traces.items())]
+                print(f"  {endpoint_name[:55]}... -> {total} traces ({', '.join(breakdown)})")
+
     # Collect all endpoints
-    all_endpoints = set()
+    endpoint_names: set[str] = set()
     for timings in timings_list:
-        all_endpoints.update(timings.keys())
-    all_endpoints = sorted(all_endpoints)
+        endpoint_names.update(timings.keys())
+    all_endpoints = sorted(endpoint_names)
 
     # Aggregate per-endpoint stats across all launches. Powers the
     # median-vs-slowest, fastest-vs-slowest and trend tabs. We use the
     # median-of-each-launch (not avg) to pick the fastest / slowest run
     # because median is robust to a single freak slow call inside a launch.
-    endpoint_aggregate_stats = {}
+    endpoint_aggregate_stats: dict[str, EndpointAggregate] = {}
     for endpoint in all_endpoints:
-        all_durations = []
-        per_launch = []
+        all_durations: list[float] = []
+        per_launch: list[LaunchRunStats] = []
         for i, timings in enumerate(timings_list):
             durations = timings.get(endpoint, [])
             all_durations.extend(durations)
@@ -2707,8 +2891,8 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         if not populated or not all_durations:
             continue
 
-        fastest_pl = min(populated, key=lambda x: x['median'])
-        slowest_pl = max(populated, key=lambda x: x['median'])
+        fastest_pl = min(populated, key=lambda pipeline_row: pipeline_row['median'] or 0.0)
+        slowest_pl = max(populated, key=lambda pipeline_row: pipeline_row['median'] or 0.0)
 
         endpoint_aggregate_stats[endpoint] = {
             'all_count':           len(all_durations),
@@ -2722,7 +2906,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         }
 
     # Calculate stats for each launch
-    launch_stats = []
+    launch_stats: list[LaunchStat] = []
     for i, (label, logs, timings) in enumerate(zip(launch_labels, logs_list, timings_list)):
         total_logs = logs.get('page', {}).get('totalElements', 0)
         total_requests = sum(len(v) for v in timings.values())
@@ -2733,7 +2917,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             'total_requests': total_requests,
             'num': i + 1
         })
-    
+
     # Build endpoint rows - card-based layout for each endpoint
     endpoint_cards = []
     endpoint_idx = 0
@@ -2741,10 +2925,10 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         method = endpoint.split()[0]
         method_class = method.lower()
         url = endpoint.split(' ', 1)[1] if ' ' in endpoint else endpoint
-        
+
         # Get timing data for each launch
-        launch_data = []
-        avgs = []
+        launch_data: list[LaunchTiming] = []
+        avgs: list[float | None] = []
         for i, (label, timings) in enumerate(zip(launch_labels, timings_list)):
             durations = timings.get(endpoint, [])
             if durations:
@@ -2761,10 +2945,10 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             else:
                 avgs.append(None)
                 launch_data.append({'num': i + 1, 'label': label, 'avg': None, 'count': 0})
-        
+
         # Calculate baseline (first launch with data) for comparison
         baseline_avg = next((a for a in avgs if a is not None), None)
-        
+
         timing_blocks = []
         for i, ld in enumerate(launch_data):
             timing_id = f"timing-{endpoint_idx}-{i}"
@@ -2773,17 +2957,17 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                 diff_text = ""
                 if baseline_avg and i > 0 and avgs[0] is not None:
                     diff = ld['avg'] - avgs[0]
-                    diff_pct = (diff / avgs[0] * 100) if avgs[0] > 0 else 0
-                    if diff < -0.001:
+                    diff_pct = (diff / avgs[0] * _PERCENT) if avgs[0] > 0 else 0
+                    if diff < -_DIFF_EPSILON_SECS:
                         diff_class = "better"
                         diff_text = f"{diff_pct:.1f}%"
-                    elif diff > 0.001:
+                    elif diff > _DIFF_EPSILON_SECS:
                         diff_class = "worse"
                         diff_text = f"+{diff_pct:.1f}%"
                     else:
                         diff_class = "same"
                         diff_text = "0%"
-                
+
                 timing_blocks.append(f'''
                     <div class="launch-timing" id="{timing_id}">
                         <div class="launch-label">{ld['label']}</div>
@@ -2803,41 +2987,40 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         <div class="timing-value" id="{timing_id}-avg">N/A</div>
                     </div>
                 ''')
-        
+
         # Build payload breakdown section if detailed data is available
         payload_details_html = ""
         if detailed_timings_list:
             # Collect all unique payloads across all launches for this endpoint
-            all_payloads = set()
+            all_payloads: set[str] = set()
             for detailed in detailed_timings_list:
                 if endpoint in detailed:
                     all_payloads.update(detailed[endpoint]['by_payload'].keys())
-            
+
             if all_payloads:
                 payload_rows = []
-                payload_row_idx = 0
-                for payload_str in sorted(all_payloads):
+                for payload_row_idx, payload_str in enumerate(sorted(all_payloads)):
                     # Truncate long payloads for display
-                    display_payload = payload_str[:100] + '...' if len(payload_str) > 100 else payload_str
-                    
+                    display_payload = payload_str[:_PAYLOAD_PREVIEW_CHARS] + '...' if len(payload_str) > _PAYLOAD_PREVIEW_CHARS else payload_str
+
                     # Prettify JSON for full view
                     try:
                         payload_obj = json.loads(payload_str)
                         full_payload = json.dumps(payload_obj, indent=2, sort_keys=True)
-                    except Exception:
+                    except ValueError:
                         full_payload = payload_str
-                    
+
                     # Escape for HTML
                     full_payload_escaped = full_payload.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
                     display_payload_escaped = display_payload.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-                    
+
                     payload_timing_blocks = []
-                    payload_avgs = []
-                    for i, (label, detailed) in enumerate(zip(launch_labels, detailed_timings_list)):
+                    payload_avgs: list[float | None] = []
+                    for label, detailed in zip(launch_labels, detailed_timings_list):
                         durations = []
                         if endpoint in detailed:
                             durations = detailed[endpoint]['by_payload'].get(payload_str, [])
-                        
+
                         if durations:
                             avg = sum(durations) / len(durations)
                             payload_avgs.append(avg)
@@ -2860,7 +3043,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                                     <div class="payload-value">N/A</div>
                                 </div>
                             ''')
-                    
+
                     payload_id = f"payload-{endpoint_idx}-{payload_row_idx}"
                     payload_rows.append(f'''
                         <div class="payload-row">
@@ -2874,8 +3057,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                             </div>
                         </div>
                     ''')
-                    payload_row_idx += 1
-                
+
                 payload_details_html = f'''
                     <div class="payload-details" id="details-{endpoint_idx}" onclick="event.stopPropagation();">
                         <div class="payload-section-header">
@@ -2889,44 +3071,44 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         {''.join(payload_rows)}
                     </div>
                 '''
-        
+
         # Build Datadog traces section for this endpoint - grouped by launch
         dd_section_html = ""
         endpoint_key = f'{method} {url}'
-        launch_traces = dd_traces_by_endpoint_launch.get(endpoint_key, {})
+        launch_traces: dict[int, list[DdTraceWithPayload]] = dict(dd_traces_by_endpoint_launch.get(endpoint_key) or {})
         total_traces = sum(len(t) for t in launch_traces.values())
-        
+
         if total_traces > 0:
             la_tz = ZoneInfo("America/Los_Angeles")
             launch_sections = []
-            
+
             for launch_idx, traces in sorted(launch_traces.items()):
                 if not traces:
                     continue
-                
+
                 # Get launch label with index number for clarity
                 base_label = launch_labels[launch_idx] if launch_idx < len(launch_labels) else f'Launch {launch_idx+1}'
                 launch_label = f"Launch {launch_idx + 1}: {base_label}"
                 trace_rows = []
-                
-                for trace in sorted(traces, key=lambda t: t['duration_s'], reverse=True):
+
+                for endpoint_trace in sorted(traces, key=lambda trace_row: trace_row['duration_s'], reverse=True):
                     try:
-                        dt = datetime.fromisoformat(trace['timestamp'].replace('Z', '+00:00')).astimezone(la_tz)
-                        time_str = dt.strftime("%m/%d %H:%M:%S")
+                        trace_dt = datetime.fromisoformat(endpoint_trace['timestamp'].replace('Z', '+00:00')).astimezone(la_tz)
+                        time_str = trace_dt.strftime("%m/%d %H:%M:%S")
                     except (ValueError, TypeError):
-                        time_str = trace['timestamp'][:19]
-                    
-                    trace_url = get_datadog_trace_url(trace['trace_id'])
-                    status_class = 'success' if 200 <= trace['status'] < 400 else 'error'
-                    payload_display = trace.get('payload', '')[:150] if trace.get('payload') else '(no payload)'
+                        time_str = endpoint_trace['timestamp'][:19]
+
+                    trace_url = get_datadog_trace_url(endpoint_trace['trace_id'])
+                    status_class = 'success' if _HTTP_OK_MIN <= endpoint_trace['status'] < _HTTP_CLIENT_ERROR_MIN else 'error'
+                    payload_display = endpoint_trace.get('payload', '')[:150] if endpoint_trace.get('payload') else '(no payload)'
                     payload_escaped = payload_display.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
-                    resource_display = trace.get('resource', '')[:60]
-                    
+                    resource_display = endpoint_trace.get('resource', '')[:60]
+
                     trace_rows.append(f'''
-                        <div class="dd-trace-row" data-duration="{trace['duration_s']:.2f}">
+                        <div class="dd-trace-row" data-duration="{endpoint_trace['duration_s']:.2f}">
                             <div class="dd-trace-main">
-                                <span class="dd-trace-duration">{trace['duration_s']:.2f}s</span>
-                                <span class="dd-trace-status {status_class}">{trace['status']}</span>
+                                <span class="dd-trace-duration">{endpoint_trace['duration_s']:.2f}s</span>
+                                <span class="dd-trace-status {status_class}">{endpoint_trace['status']}</span>
                                 <span class="dd-trace-resource">{resource_display}</span>
                                 <span class="dd-trace-time">{time_str}</span>
                                 <a href="{trace_url}" target="_blank" class="dd-trace-link" onclick="event.stopPropagation();">View in Datadog →</a>
@@ -2934,7 +3116,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                             <div class="dd-trace-payload">Payload: {payload_escaped}</div>
                         </div>
                     ''')
-                
+
                 launch_group_id = f"dd-launch-{endpoint_idx}-{launch_idx}"
                 launch_sections.append(f'''
                     <div class="dd-launch-group" id="{launch_group_id}">
@@ -2947,8 +3129,8 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         </div>
                     </div>
                 ''')
-            
-            url_short = url[-50:] if len(url) > 50 else url
+
+            url_short = url[-_URL_TAIL_CHARS:] if len(url) > _URL_TAIL_CHARS else url
             dd_section_html = f'''
                 <div class="dd-section" id="dd-section-{endpoint_idx}" onclick="event.stopPropagation();">
                     <div class="dd-header" onclick="toggleDdSection({endpoint_idx}); event.stopPropagation();">
@@ -2957,8 +3139,8 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         <span class="dd-count" id="dd-count-{endpoint_idx}">({total_traces} total)</span>
                         <div class="dd-filter" onclick="event.stopPropagation();">
                             <label>Min:</label>
-                            <input type="number" step="0.5" value="3" min="0" class="dd-duration-filter" 
-                                   oninput="filterDdTraces({endpoint_idx}, this.value)" 
+                            <input type="number" step="0.5" value="3" min="0" class="dd-duration-filter"
+                                   oninput="filterDdTraces({endpoint_idx}, this.value)"
                                    onclick="event.stopPropagation();">
                             <span>s</span>
                         </div>
@@ -2968,7 +3150,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     </div>
                 </div>
             '''
-        
+
         endpoint_cards.append(f'''
             <div class="endpoint-card" onclick="toggleDetails({endpoint_idx})">
                 <div class="endpoint-header">
@@ -2984,13 +3166,13 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             </div>
         ''')
         endpoint_idx += 1
-    
+
     # Build data structure for JavaScript filtering
-    js_data = {
+    js_data: JsData = {
         'labels': launch_labels,
         'endpoints': {}
     }
-    
+
     if detailed_timings_list:
         for ep_idx, endpoint in enumerate(all_endpoints):
             js_data['endpoints'][endpoint] = {
@@ -3003,9 +3185,9 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         if payload_str not in js_data['endpoints'][endpoint]['by_payload']:
                             js_data['endpoints'][endpoint]['by_payload'][payload_str] = {}
                         js_data['endpoints'][endpoint]['by_payload'][payload_str][i] = durations
-    
+
     js_data_json = json.dumps(js_data)
-    
+
     # Build launch info cards.
     # Launches are already sorted oldest -> newest (left -> right). Annotate the
     # leftmost as "oldest (baseline)" and the rightmost as "newest" so the column
@@ -3013,9 +3195,9 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
     launch_info_cards = []
     _n_launches = len(launch_stats)
     for _idx, stat in enumerate(launch_stats):
-        if _n_launches >= 2 and _idx == 0:
+        if _n_launches >= _MIN_COMPARISON_LAUNCHES and _idx == 0:
             _position = '<div class="launch-position oldest">oldest (baseline)</div>'
-        elif _n_launches >= 2 and _idx == _n_launches - 1:
+        elif _n_launches >= _MIN_COMPARISON_LAUNCHES and _idx == _n_launches - 1:
             _position = '<div class="launch-position newest">newest</div>'
         else:
             _position = ''
@@ -3032,12 +3214,12 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
     # Tab 2: fastest run vs slowest run, per endpoint.
     # Tab 3: line chart of per-iter median / avg per endpoint.
     # Tab 4: existing full N-launch comparison.
-    show_tabs = n >= 4
+    show_tabs = n >= _MIN_LAUNCHES_FOR_FULL_TAB
 
-    def _fmt_secs(v):
-        return f"{v:.3f}s" if v is not None else "N/A"
+    def _fmt_secs(seconds: float | None) -> str:
+        return f"{seconds:.3f}s" if seconds is not None else "N/A"
 
-    def _diff_pct_html(slower, faster):
+    def _diff_pct_html(slower: float | None, faster: float | None) -> str:
         if faster is None or slower is None or faster <= 0:
             return ''
         pct = (slower - faster) / faster * 100
@@ -3073,7 +3255,8 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             slow_idx = slowest['launch_idx']
             if 0 <= slow_idx < len(detailed_timings_list):
                 slow_detailed = detailed_timings_list[slow_idx]
-                slow_by_payload = (slow_detailed.get(endpoint, {}) or {}).get('by_payload', {})
+                slow_endpoint_detail = slow_detailed.get(endpoint)
+                slow_by_payload = slow_endpoint_detail['by_payload'] if slow_endpoint_detail else {}
                 if slow_by_payload:
                     payload_rows = []
                     # Sort by avg duration desc so the slowest payloads bubble
@@ -3090,11 +3273,11 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         min_d = min(durations)
                         max_d = max(durations)
                         cnt   = len(durations)
-                        display_payload = (payload_str[:140] + '...') if len(payload_str) > 140 else payload_str
+                        display_payload = (payload_str[:_PAYLOAD_PREVIEW_WIDE_CHARS] + '...') if len(payload_str) > _PAYLOAD_PREVIEW_WIDE_CHARS else payload_str
                         try:
                             payload_obj = json.loads(payload_str)
                             full_payload = json.dumps(payload_obj, indent=2, sort_keys=True)
-                        except Exception:
+                        except ValueError:
                             full_payload = payload_str
                         # SECURITY-REVIEW: payloads are echoed straight from
                         # RP into the rendered HTML -- escape both the preview
@@ -3276,7 +3459,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
     # Lanes (top to bottom in the chart): RP launches, Databricks phases,
     # Databricks point events (business loggers, near-collocated events
     # collapsed into bursts), per-endpoint slow requests (>3s).
-    timeline_data: Optional[dict] = None
+    timeline_data: TimelineData | None = None
     if databricks_events:
         _DB_INTERESTING_PREFIXES = (
             'OlapIngestTaskDatabricks', 'DbAccessor', 'DatabricksAccessor',
@@ -3284,68 +3467,66 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             'pipeline_drain', 'optimize_table',
         )
 
-        def _ts_ms(dt: datetime) -> int:
-            return int(dt.timestamp() * 1000)
+        def _ts_ms(trace_dt: datetime) -> int:
+            return int(trace_dt.timestamp() * 1000)
 
-        def _make_event_burst(group: list) -> dict:
+        def _make_event_burst(group: list[TimelineEvent]) -> TimelineEvent:
             if len(group) == 1:
                 return {**group[0], 'count': 1}
-            loggers_seen: list = []
-            seen: set = set()
+            loggers_seen: list[str] = []
+            loggers_in_group: set[str] = set()
             for g in group:
-                if g['logger'] not in seen:
+                if g['logger'] not in loggers_in_group:
                     loggers_seen.append(g['logger'])
-                    seen.add(g['logger'])
+                    loggers_in_group.add(g['logger'])
             return {
                 'ts_ms':    group[0]['ts_ms'],
-                'logger':   f"burst (×{len(group)})",
+                'logger':   f"burst (\u00d7{len(group)})",
                 'level':    'BURST',
-                'message':  '; '.join(loggers_seen[:5]) + (f"  +{len(loggers_seen) - 5} more" if len(loggers_seen) > 5 else ''),
+                'message':  '; '.join(loggers_seen[:_BURST_LOGGER_PREVIEW]) + (f"  +{len(loggers_seen) - _BURST_LOGGER_PREVIEW} more" if len(loggers_seen) > _BURST_LOGGER_PREVIEW else ''),
                 'approx':   any(g['approx'] for g in group),
                 'count':    len(group),
                 'children': [{'logger': g['logger'], 'message': g['message']} for g in group],
             }
 
         # Lane 1: RP launches -- derive (start, end) per launch from log entries.
-        rp_launches_data: list = []
+        rp_launches_data: list[TimelineLaunch] = []
         for i, logs in enumerate(logs_list):
-            entries = logs if isinstance(logs, list) else logs.get('content', logs.get('items', []))
-            times: list = []
-            for entry in entries:
-                if not isinstance(entry, dict):
+            raw_entries = logs.get('content', logs.get('items', []))
+            log_entries = raw_entries if isinstance(raw_entries, list) else []
+            launch_times: list[datetime] = []
+            for log_entry in log_entries:
+                if not isinstance(log_entry, dict):
                     continue
-                t = entry.get('time')
-                if not t:
-                    continue
-                try:
-                    times.append(datetime.fromisoformat(t.replace('Z', '+00:00')))
-                except Exception:
-                    pass
-            if not times:
+                entry_time = _parse_rp_timestamp(log_entry.get('time'))
+                if entry_time is not None:
+                    launch_times.append(entry_time)
+            if not launch_times:
                 continue
             rp_launches_data.append({
                 'label': launch_labels[i] if i < len(launch_labels) else f'L{i+1}',
                 'id':    str(launch_ids[i]) if launch_ids and i < len(launch_ids) else f'L{i+1}',
-                'start': _ts_ms(min(times)),
-                'end':   _ts_ms(max(times)),
+                'start': _ts_ms(min(launch_times)),
+                'end':   _ts_ms(max(launch_times)),
             })
 
         # Lane 2: Databricks phase intervals.
-        db_phases_data: list = []
-        for e in databricks_events:
-            if e.level == 'PHASE' and e.end_timestamp and e.duration_s:
-                db_phases_data.append({
-                    'logger':     e.logger,
-                    'start':      _ts_ms(e.timestamp),
-                    'end':        _ts_ms(e.end_timestamp),
-                    'duration_s': e.duration_s,
-                    'message':    e.message,
-                    'approx':     e.approx,
-                })
+        db_phases_data: list[TimelinePhase] = [
+            {
+                'logger':     dbx_event.logger,
+                'start':      _ts_ms(dbx_event.timestamp),
+                'end':        _ts_ms(dbx_event.end_timestamp),
+                'duration_s': dbx_event.duration_s,
+                'message':    dbx_event.message,
+                'approx':     dbx_event.approx,
+            }
+            for dbx_event in databricks_events
+            if dbx_event.level == 'PHASE' and dbx_event.end_timestamp and dbx_event.duration_s
+        ]
 
         # Lane 3: business-logger point events, with near-collocated events
         # collapsed into burst markers (gap <= BURST_GAP_MS).
-        _raw_events: list = []
+        _raw_events: list[TimelineEvent] = []
         for e in databricks_events:
             if e.level == 'PHASE':
                 continue
@@ -3361,7 +3542,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         _raw_events.sort(key=lambda x: x['ts_ms'])
 
         BURST_GAP_MS = 1000
-        db_events_data: list = []
+        db_events_data: list[TimelineEvent] = []
         if _raw_events:
             _cur = [_raw_events[0]]
             for ev in _raw_events[1:]:
@@ -3380,7 +3561,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         # representative payload (the longest captured one) and backfill any
         # missing payloads from it. The flag `payload_borrowed` lets the UI
         # tell the user when they're looking at a sibling's payload.
-        _representative_payload: dict = {}
+        _representative_payload: dict[str, str] = {}
         def _is_real_payload(s: str) -> bool:
             return bool(s) and s != '(no payload)'
 
@@ -3393,16 +3574,12 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     if len(pl) > len(_representative_payload.get(endpoint, '')):
                         _representative_payload[endpoint] = pl
 
-        slow_reqs_data: list = []
+        slow_reqs_data: list[TimelineSlowRequest] = []
         for launch_idx, detailed in enumerate(detailed_timings_list or []):
             for endpoint, data in (detailed or {}).items():
                 for sr in data.get('slow_requests', []):
-                    t = sr.get('timestamp')
-                    if not t:
-                        continue
-                    try:
-                        ts = datetime.fromisoformat(t.replace('Z', '+00:00'))
-                    except Exception:
+                    slow_time = _parse_rp_timestamp(sr.get('timestamp'))
+                    if slow_time is None:
                         continue
                     raw_pl = sr.get('payload') or ''
                     if _is_real_payload(raw_pl):
@@ -3412,7 +3589,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         pl = _representative_payload.get(endpoint, '')
                         borrowed = bool(pl)
                     slow_reqs_data.append({
-                        'ts_ms':            _ts_ms(ts),
+                        'ts_ms':            _ts_ms(slow_time),
                         'endpoint':         endpoint,
                         'duration_s':       sr.get('duration', 0),
                         'launch_idx':       launch_idx,
@@ -3444,7 +3621,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         '<button class="tab-btn"        data-tab="4" onclick="switchTab(4)">Timeline</button>'
         if timeline_data else ''
     )
-    _timeline_tab_pane = f'''
+    _timeline_tab_pane = '''
         <div class="tab-pane" data-tab-pane="4">
             <div class="tab-intro">Pipeline timeline: RP launches, Databricks phases, business events, and slow requests (&gt;3s) overlaid on the full job window. Tilde (~) marks timestamps inferred from a nearby anchor; near-collocated events collapse into burst markers.</div>
             <div class="timeline-wrapper">
@@ -3596,7 +3773,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         body_locked_class = ''
         auth_overlay_html = ''
 
-    html = f'''<!DOCTYPE html>
+    return f'''<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -3710,7 +3887,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             <div class="loader-text">Filtering data...</div>
         </div>
     </div>
-    
+
     <div class="container">
         <div id="protectedContent">{protected_html_rendered}</div>
 
@@ -3718,7 +3895,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
             Report Portal Timing Comparison Tool
         </footer>
     </div>
-    
+
     <script>
         let reportData = {js_data_json};
         let trendChartData = {trend_chart_data_json};
@@ -3987,7 +4164,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         }}
         function _utcFull(epochMs) {{
             const d = new Date(epochMs);
-            return d.toISOString().replace('T', ' ').replace(/\.\d+Z$/, 'Z');
+            return d.toISOString().replace('T', ' ').replace(/\\.\\d+Z$/, 'Z');
         }}
         function _escapeHtml(s) {{
             return String(s == null ? '' : s)
@@ -4378,35 +4555,35 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                 if (icon) icon.classList.toggle('expanded');
             }}
         }}
-        
+
         function toggleDdSection(idx) {{
             const traces = document.getElementById('dd-traces-' + idx);
             const icon = document.getElementById('dd-icon-' + idx);
-            
+
             if (traces) {{
                 traces.classList.toggle('expanded');
                 icon.classList.toggle('expanded');
             }}
         }}
-        
+
         function toggleLaunchGroup(groupId) {{
             const traces = document.getElementById('traces-' + groupId);
             const icon = document.getElementById('icon-' + groupId);
-            
+
             if (traces) {{
                 traces.classList.toggle('expanded');
                 icon.classList.toggle('expanded');
             }}
         }}
-        
+
         function filterDdTraces(idx, minDuration) {{
             const container = document.getElementById('dd-traces-' + idx);
             if (!container) return;
-            
+
             const minDur = parseFloat(minDuration) || 0;
             const rows = container.querySelectorAll('.dd-trace-row');
             let visibleCount = 0;
-            
+
             rows.forEach(row => {{
                 const duration = parseFloat(row.getAttribute('data-duration')) || 0;
                 if (duration >= minDur) {{
@@ -4418,7 +4595,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     row.classList.add('hidden');
                 }}
             }});
-            
+
             // Update counts in launch group labels
             const launchGroups = container.querySelectorAll('.dd-launch-group');
             launchGroups.forEach(group => {{
@@ -4440,32 +4617,32 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     label.innerHTML = iconHtml + ' ' + baseName + ' (' + groupVisible + ' traces)';
                 }}
             }});
-            
+
             // Update count in header
             const countEl = document.getElementById('dd-count-' + idx);
             if (countEl) {{
                 countEl.textContent = '(' + visibleCount + ' shown, >= ' + minDur + 's)';
             }}
         }}
-        
+
         function togglePayload(payloadId) {{
             const full = document.getElementById('full-' + payloadId);
             const preview = document.getElementById('preview-' + payloadId);
             const icon = document.getElementById('picon-' + payloadId);
-            
+
             if (full) {{
                 full.classList.toggle('expanded');
                 icon.classList.toggle('expanded');
             }}
         }}
-        
+
         function toggleAllPayloads(endpointIdx, expand) {{
             const details = document.getElementById('details-' + endpointIdx);
             if (!details) return;
-            
+
             const payloadFulls = details.querySelectorAll('.payload-full');
             const payloadIcons = details.querySelectorAll('.payload-expand-icon');
-            
+
             payloadFulls.forEach(el => {{
                 if (expand) {{
                     el.classList.add('expanded');
@@ -4473,7 +4650,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     el.classList.remove('expanded');
                 }}
             }});
-            
+
             payloadIcons.forEach(el => {{
                 if (expand) {{
                     el.classList.add('expanded');
@@ -4482,38 +4659,38 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                 }}
             }});
         }}
-        
+
         function showLoader() {{
             document.getElementById('loaderOverlay').classList.add('visible');
         }}
-        
+
         function hideLoader() {{
             document.getElementById('loaderOverlay').classList.remove('visible');
         }}
-        
+
         function applyFilter(filterText) {{
             showLoader();
             // Normalize filter: remove spaces around colons and commas for JSON matching
             currentFilter = filterText.toLowerCase().trim();
             const normalizedFilter = currentFilter.replace(/\\s*:\\s*/g, ':').replace(/\\s*,\\s*/g, ',');
-            
+
             setTimeout(() => {{
                 const numLaunches = reportData.labels.length;
                 let totalMatched = 0;
-                
+
                 for (const [endpoint, data] of Object.entries(reportData.endpoints)) {{
                     const epIdx = data.idx;
                     const launchDurations = {{}};
-                    
+
                     for (let i = 0; i < numLaunches; i++) {{
                         launchDurations[i] = [];
                     }}
-                    
+
                     for (const [payload, launchData] of Object.entries(data.by_payload)) {{
                         // Try both original and normalized filter
                         const payloadLower = payload.toLowerCase();
-                        const matches = currentFilter === '' || 
-                            payloadLower.includes(currentFilter) || 
+                        const matches = currentFilter === '' ||
+                            payloadLower.includes(currentFilter) ||
                             payloadLower.includes(normalizedFilter);
                         if (matches) {{
                             for (const [launchIdx, durations] of Object.entries(launchData)) {{
@@ -4522,7 +4699,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                             }}
                         }}
                     }}
-                    
+
                     // Calculate baseline for diff
                     let baselineAvg = null;
                     for (let i = 0; i < numLaunches; i++) {{
@@ -4531,29 +4708,29 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                             break;
                         }}
                     }}
-                    
+
                     // Update each launch's timing display
                     for (let i = 0; i < numLaunches; i++) {{
                         const timingId = `timing-${{epIdx}}-${{i}}`;
                         const durations = launchDurations[i];
-                        
+
                         const avgEl = document.getElementById(`${{timingId}}-avg`);
                         const minEl = document.getElementById(`${{timingId}}-min`);
                         const maxEl = document.getElementById(`${{timingId}}-max`);
                         const countEl = document.getElementById(`${{timingId}}-count`);
                         const diffEl = document.getElementById(`${{timingId}}-diff`);
                         const containerEl = document.getElementById(timingId);
-                        
+
                         if (durations.length > 0) {{
                             const avg = durations.reduce((a, b) => a + b, 0) / durations.length;
                             const min = Math.min(...durations);
                             const max = Math.max(...durations);
-                            
+
                             if (avgEl) avgEl.textContent = avg.toFixed(3) + 's';
                             if (minEl) minEl.textContent = 'min: ' + min.toFixed(3) + 's';
                             if (maxEl) maxEl.textContent = 'max: ' + max.toFixed(3) + 's';
                             if (countEl) countEl.textContent = durations.length + ' calls';
-                            
+
                             if (diffEl && baselineAvg && i > 0) {{
                                 const diff = avg - baselineAvg;
                                 const diffPct = (diff / baselineAvg * 100);
@@ -4571,7 +4748,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                             }} else if (diffEl && i === 0) {{
                                 diffEl.textContent = '';
                             }}
-                            
+
                             if (containerEl) {{
                                 containerEl.classList.remove('na');
                             }}
@@ -4587,11 +4764,11 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                         }}
                     }}
                 }}
-                
+
                 // Update filter status
                 const filterStatus = document.getElementById('filterStatus');
                 const clearBtn = document.getElementById('clearFilter');
-                
+
                 if (currentFilter !== '') {{
                     filterStatus.textContent = `Filtered by "${{currentFilter}}" - ${{totalMatched}} matching requests`;
                     filterStatus.classList.add('visible');
@@ -4600,11 +4777,11 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
                     filterStatus.classList.remove('visible');
                     clearBtn.classList.remove('visible');
                 }}
-                
+
                 hideLoader();
             }}, 50);
         }}
-        
+
         function clearFilter() {{
             const inp = document.getElementById('searchInput');
             if (inp) inp.value = '';
@@ -4618,25 +4795,24 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
     </script>
 </body>
 </html>'''
-    return html
 
 
-def serve_html(html_content: str):
+def serve_html(html_content: str) -> None:
     """Serve HTML content on HTTP server."""
-    
+
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
+        def do_GET(self) -> None:
             self.send_response(200)
             self.send_header('Content-type', 'text/html')
             self.end_headers()
             self.wfile.write(html_content.encode())
-        
-        def log_message(self, format, *args):
+
+        def log_message(self, message_format: str, *format_args: object) -> None:
             pass
-    
+
     class ReuseAddrTCPServer(socketserver.TCPServer):
         allow_reuse_address = True
-    
+
     with ReuseAddrTCPServer(("", PORT), Handler) as httpd:
         print(f"\n{'='*60}")
         print(f"  HTML Report available at: http://localhost:{PORT}")
@@ -4645,8 +4821,25 @@ def serve_html(html_content: str):
         httpd.serve_forever()
 
 
-def generate_report_for_urls(urls, payload_key=None, log=print, report_password=None,
-                              databricks_log_dir=None):
+class ResolvedLaunch(TypedDict):
+    url: str
+    original_id: str
+    numeric_id: str
+    start_time: int
+    start_time_str: str
+
+
+class ReportMeta(TypedDict):
+    mode: str
+    num_launches: int
+    launch_ids: list[str]
+    labels: list[str]
+    endpoints: int
+
+
+def generate_report_for_urls(urls: list[str], payload_key: str | None = None, log: Callable[[str], object] = print,
+                             report_password: str | None = None,
+                             databricks_log_dir: str | None = None) -> tuple[str, ReportMeta]:
     """Run the same pipeline as the CLI but return the rendered HTML instead
     of serving it. Used by the SPA backend so it can persist the report to
     disk and serve it later. Mirrors the dispatch in ``main()`` exactly.
@@ -4670,8 +4863,8 @@ def generate_report_for_urls(urls, payload_key=None, log=print, report_password=
     """
     if not urls:
         raise ValueError("at least one Report Portal URL is required")
-    if len(urls) > 20:
-        raise ValueError("Maximum 20 URLs supported")
+    if len(urls) > MAX_LAUNCH_URLS:
+        raise ValueError(f"Maximum {MAX_LAUNCH_URLS} URLs supported")
     if not TOKEN:
         raise RuntimeError("RP_TOKEN environment variable is required")
 
@@ -4689,7 +4882,7 @@ def generate_report_for_urls(urls, payload_key=None, log=print, report_password=
             payload_key=payload_key,
             report_password=report_password,
         )
-        meta = {
+        meta: ReportMeta = {
             "mode":         "single",
             "num_launches": 1,
             "launch_ids":   [numeric_id],
@@ -4698,7 +4891,7 @@ def generate_report_for_urls(urls, payload_key=None, log=print, report_password=
         }
         return html, meta
 
-    def _resolve(i_url):
+    def _resolve(i_url: tuple[int, str]) -> ResolvedLaunch:
         i, url = i_url
         launch_id = extract_launch_id(url)
         log(f"Fetching info for launch {i+1} (ID: {launch_id})...")
@@ -4717,7 +4910,7 @@ def generate_report_for_urls(urls, payload_key=None, log=print, report_password=
 
     launch_labels = [launch['start_time_str'] for launch in launches]
 
-    def _fetch_and_analyze(launch):
+    def _fetch_and_analyze(launch: ResolvedLaunch) -> tuple[LogsData, Timings, defaultdict[str, EndpointDetail]]:
         log(f"Fetching logs for {launch['start_time_str']} (ID: {launch['numeric_id']})...")
         logs    = fetch_logs_with_cache(launch['numeric_id'], with_responses=bool(payload_key))
         timings = analyze_timings(logs, payload_key=payload_key)
@@ -4738,7 +4931,7 @@ def generate_report_for_urls(urls, payload_key=None, log=print, report_password=
     # Resolution order for the log dir: explicit kwarg (per-report upload via
     # the SPA) > DOKIMOS_DATABRICKS_LOG_DIR env var > disabled.
     effective_dbx_log_dir = databricks_log_dir or DATABRICKS_LOG_DIR
-    databricks_events: list = []
+    databricks_events: list[LogEvent] = []
     if effective_dbx_log_dir:
         log(f"Fetching Databricks events from {effective_dbx_log_dir}...")
         try:
@@ -4749,7 +4942,7 @@ def generate_report_for_urls(urls, payload_key=None, log=print, report_password=
                     f"{databricks_events[-1].timestamp.isoformat()})")
             else:
                 log(f"  No events parsed from {DATABRICKS_LOG_DIR}")
-        except Exception as exc:
+        except (OSError, ValueError) as exc:
             log(f"  WARN: failed to load Databricks logs: {exc}")
 
     launch_ids = [launch['numeric_id'] for launch in launches]
@@ -4759,7 +4952,7 @@ def generate_report_for_urls(urls, payload_key=None, log=print, report_password=
         report_password=report_password,
         databricks_events=databricks_events,
     )
-    all_eps = set()
+    all_eps: set[str] = set()
     for t in timings_list:
         all_eps.update(t.keys())
     meta = {
@@ -4772,7 +4965,7 @@ def generate_report_for_urls(urls, payload_key=None, log=print, report_password=
     return html, meta
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(
         description='Analyze endpoint response times from Report Portal logs.',
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -4785,24 +4978,24 @@ Examples:
         """
     )
     parser.add_argument('urls', help='Report Portal URL(s) - comma-separated for comparison (max 20)')
-    parser.add_argument('--key', '-k', dest='payload_key', 
+    parser.add_argument('--key', '-k', dest='payload_key',
                         help='Group by presence of this key in request payload (also filters 4xx errors)')
-    
+
     args = parser.parse_args()
-    
+
     # Parse comma-separated URLs
     urls = [u.strip() for u in args.urls.split(',') if u.strip()]
-    
-    if len(urls) > 20:
-        parser.error("Maximum 20 URLs supported")
-    
+
+    if len(urls) > MAX_LAUNCH_URLS:
+        parser.error(f"Maximum {MAX_LAUNCH_URLS} URLs supported")
+
     if not TOKEN:
         print("Error: RP_TOKEN environment variable is required", file=sys.stderr)
         print("  export RP_TOKEN='your_token_here'", file=sys.stderr)
         sys.exit(1)
-    
+
     payload_key = args.payload_key
-    
+
     try:
         if len(urls) == 1:
             # Single launch analysis
@@ -4812,16 +5005,16 @@ Examples:
             launch_info = resolve_launch_id(launch_id)
             numeric_id = launch_info['numeric_id']
             print(f"Fetching logs for launch ID: {numeric_id}...")
-            
+
             logs_data = fetch_logs_with_cache(numeric_id, with_responses=bool(payload_key))
             endpoint_timings = analyze_timings(logs_data, payload_key=payload_key)
-            
+
             if payload_key:
                 print(f"  Grouping by presence of '{payload_key}' in payload")
                 print("  Filtering out 4xx error responses")
-            
+
             print_report(display_id, logs_data, endpoint_timings, payload_key=payload_key)
-            
+
             html = generate_html(display_id, logs_data, endpoint_timings, payload_key=payload_key)
             serve_html(html)
         else:
@@ -4839,44 +5032,44 @@ Examples:
                     'start_time': launch_info['start_time'],
                     'start_time_str': launch_info['start_time_str']
                 })
-            
+
             # Sort by start_time (oldest first, left to right)
             launches.sort(key=lambda x: x['start_time'])
-            
+
             print("\nLaunches sorted by date (oldest to newest):")
             for launch in launches:
                 print(f"  {launch['start_time_str']} - ID: {launch['numeric_id']}")
             print()
-            
+
             # Fetch logs for each sorted launch
             launch_labels = []
             logs_list = []
             timings_list = []
             detailed_timings_list = []
-            
+
             for launch in launches:
                 launch_labels.append(launch['start_time_str'])
                 print(f"Fetching logs for {launch['start_time_str']} (ID: {launch['numeric_id']})...")
                 logs = fetch_logs_with_cache(launch['numeric_id'], with_responses=bool(payload_key))
                 timings = analyze_timings(logs, payload_key=payload_key)
                 detailed = analyze_timings_detailed(logs)
-                
+
                 logs_list.append(logs)
                 timings_list.append(timings)
                 detailed_timings_list.append(detailed)
-            
+
             if payload_key:
                 print(f"  Grouping by presence of '{payload_key}' in payload")
                 print("  Filtering out 4xx error responses")
-            
+
             print_multi_comparison(launch_labels, logs_list, timings_list)
-            
+
             # Extract launch IDs for Datadog caching
             launch_ids = [launch['numeric_id'] for launch in launches]
-            
+
             html = generate_multi_comparison_html(launch_labels, logs_list, timings_list, detailed_timings_list, launch_ids=launch_ids)
             serve_html(html)
-        
+
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

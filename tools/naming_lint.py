@@ -34,7 +34,7 @@ def generated(file_text: str) -> bool:
     return GENERATED_MARK in "\n".join(file_text.splitlines()[:5])
 
 
-def bound_names(tree_node: ast.AST) -> list:
+def bound_names(tree_node: ast.AST) -> list[tuple[str, int]]:
     if isinstance(tree_node, ast.Name) and isinstance(tree_node.ctx, ast.Store) and not tree_node.id.startswith("_"):
         return [(tree_node.id, tree_node.lineno)]
     if isinstance(tree_node, ast.arg):
@@ -57,12 +57,12 @@ def call_name(tree_node: ast.Call) -> str:
     return ""
 
 
-def python_findings(file_text: str, added: set[int]) -> list:
+def python_findings(file_text: str, added: set[int]) -> list[tuple[int, str]]:
     try:
         tree = ast.parse(file_text)
     except SyntaxError:
         return []
-    findings = []
+    findings: list[tuple[int, str]] = []
     source_lines = file_text.splitlines()
     for tree_node in ast.walk(tree):
         for identifier, line_number in bound_names(tree_node):
@@ -78,7 +78,7 @@ def python_findings(file_text: str, added: set[int]) -> list:
     return findings
 
 
-def go_short(code_text: str) -> list:
+def go_short(code_text: str) -> list[str]:
     code = code_text.split("//", 1)[0]
     if ":=" not in code:
         return []
@@ -102,8 +102,8 @@ def go_code_lines(file_text: str) -> list[tuple[int, str]]:
     return code_lines
 
 
-def go_findings(file_text: str, added: set[int]) -> list:
-    findings = []
+def go_findings(file_text: str, added: set[int]) -> list[tuple[int, str]]:
+    findings: list[tuple[int, str]] = []
     for number, code_text in go_code_lines(file_text):
         if number not in added or LIBRARY_MARK in code_text:
             continue

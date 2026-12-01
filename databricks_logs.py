@@ -29,7 +29,10 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import TYPE_CHECKING, TextIO
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
 
 
 @dataclass
@@ -40,11 +43,11 @@ class LogEvent:
     logger: str
     message: str
     approx: bool = False                      # True if timestamp inferred from nearby anchor
-    end_timestamp: Optional[datetime] = None  # PHASE intervals: completion time
-    duration_s: Optional[float] = None        # PHASE intervals: known duration from log line
+    end_timestamp: datetime | None = None
+    duration_s: float | None = None
 
-    def to_dict(self) -> dict:
-        d = {
+    def to_dict(self) -> dict[str, str | bool | float]:
+        event_fields: dict[str, str | bool | float] = {
             "timestamp": self.timestamp.astimezone(timezone.utc).isoformat(),
             "source": self.source,
             "level": self.level,
@@ -53,10 +56,10 @@ class LogEvent:
             "approx": self.approx,
         }
         if self.end_timestamp is not None:
-            d["end_timestamp"] = self.end_timestamp.astimezone(timezone.utc).isoformat()
+            event_fields["end_timestamp"] = self.end_timestamp.astimezone(timezone.utc).isoformat()
         if self.duration_s is not None:
-            d["duration_s"] = self.duration_s
-        return d
+            event_fields["duration_s"] = self.duration_s
+        return event_fields
 
 
 # log4j:  YY/MM/DD HH:MM:SS LEVEL Logger$: message
@@ -104,16 +107,16 @@ _MONTHS = {m: i + 1 for i, m in enumerate(
 )}
 
 
-def _open_text(path: Path):
+def _open_text(path: Path) -> TextIO:
     if path.suffix == ".gz":
         return gzip.open(path, mode="rt", encoding="utf-8", errors="replace")
-    return open(path, mode="r", encoding="utf-8", errors="replace")
+    return open(path, encoding="utf-8", errors="replace")
 
 
 def parse_log4j_file(path: Path) -> Iterator[LogEvent]:
     """Yields one LogEvent per log4j header line. Continuation lines
     (stack traces, etc.) are appended to the preceding event's message."""
-    current: Optional[LogEvent] = None
+    current: LogEvent | None = None
     with _open_text(path) as f:
         for raw in f:
             line = raw.rstrip("\n")
@@ -134,22 +137,22 @@ def parse_log4j_file(path: Path) -> Iterator[LogEvent]:
         yield current
 
 
-def _filename_default_ts(name: str) -> Optional[datetime]:
+def _filename_default_ts(filename: str) -> datetime | None:
     """If the filename embeds an hour (stdout--YYYY-MM-DD--HH-MM.txt), return
     that as a UTC datetime to seed latest_ts. Used as a coarse fallback for
     untimestamped phase markers in files that lack any inline anchor."""
-    m = HOURLY_FILE_RE.match(name)
-    if not m:
+    filename_match = HOURLY_FILE_RE.match(filename)
+    if not filename_match:
         return None
-    yr, mo, dd, hh, mm = (int(x) for x in m.groups())
-    return datetime(yr, mo, dd, hh, mm, 0, tzinfo=timezone.utc)
+    year, month, day, hour, minute = (int(digits) for digits in filename_match.groups())
+    return datetime(year, month, day, hour, minute, 0, tzinfo=timezone.utc)
 
 
-def _scan_anchors(lines: list) -> tuple:
+def _scan_anchors(lines: list[str]) -> tuple[list[int], list[datetime]]:
     """Return parallel lists (line_indices, timestamps) for every GC log line
     and wall-clock anchor in the file."""
-    line_idx: list = []
-    ts_list: list = []
+    line_idx: list[int] = []
+    ts_list: list[datetime] = []
     for i, raw in enumerate(lines):
         line = raw.rstrip("\n")
         m = GC_LINE_RE.match(line)
@@ -170,14 +173,14 @@ def _scan_anchors(lines: list) -> tuple:
 
 
 def _nearest_ts(
-    idx: int, line_idx: list, ts_list: list, fallback: Optional[datetime]
-) -> Optional[datetime]:
+    idx: int, line_idx: list[int], ts_list: list[datetime], fallback: datetime | None
+) -> datetime | None:
     """Return the timestamp of the anchor whose line number is closest to idx.
     line_idx is assumed sorted ascending (it is, since we collect top-down)."""
     if not line_idx:
         return fallback
     pos = bisect.bisect_left(line_idx, idx)
-    best: Optional[tuple] = None  # (distance, ts)
+    best: tuple[int, datetime] | None = None
     if pos > 0:
         best = (abs(idx - line_idx[pos - 1]), ts_list[pos - 1])
     if pos < len(line_idx):
@@ -203,7 +206,7 @@ def parse_stdout_file(path: Path) -> Iterator[LogEvent]:
 
         m = GC_LINE_RE.match(line)
         if m:
-            iso, level, msg = m.groups()
+            iso, _level, msg = m.groups()
             ts = datetime.strptime(iso, "%Y-%m-%dT%H:%M:%S.%f%z")
             yield LogEvent(timestamp=ts, source="stdout", level="GC",
                            logger="gc", message=msg)
@@ -256,12 +259,12 @@ def parse_stdout_file(path: Path) -> Iterator[LogEvent]:
 
         m = STDOUT_SQL_RE.match(line)
         if m:
-            ts = _nearest_ts(i, anchor_lines, anchor_ts, fallback)
-            if ts is None:
+            sql_ts = _nearest_ts(i, anchor_lines, anchor_ts, fallback)
+            if sql_ts is None:
                 continue
             caller = m.group(1)
             yield LogEvent(
-                timestamp=ts, source="stdout", level="SQL",
+                timestamp=sql_ts, source="stdout", level="SQL",
                 logger=caller,
                 message=f"Executing SQL query from {caller}",
                 approx=True,
@@ -283,33 +286,35 @@ def parse_stderr_file(path: Path) -> Iterator[LogEvent]:
                            logger=logger, message=msg)
 
 
-def _refine_phase_intervals(events: list) -> None:
+def _refine_phase_intervals(events: list[LogEvent]) -> None:
     """Refine PHASE event intervals by snapping each phase's end down to the
     next phase's start when they currently overlap. Application phases (drain
     -> optimize -> ...) run sequentially with sub-second handoff, so an overlap
     means the earlier phase's end timestamp was anchored to a GC line that
     actually fired during the later phase. Mutates events in place."""
-    phases = [
-        e for e in events
-        if e.level == "PHASE" and e.end_timestamp is not None and e.duration_s is not None
+    phases: list[tuple[LogEvent, datetime, float]] = [
+        (dbx_event, dbx_event.end_timestamp, dbx_event.duration_s)
+        for dbx_event in events
+        if dbx_event.level == "PHASE" and dbx_event.end_timestamp is not None and dbx_event.duration_s is not None
     ]
-    phases.sort(key=lambda e: e.end_timestamp)
+    phases.sort(key=lambda phase: phase[1])
     for i in range(len(phases) - 1):
-        cur, nxt = phases[i], phases[i + 1]
-        if cur.end_timestamp > nxt.timestamp:
-            cur.end_timestamp = nxt.timestamp
-            cur.timestamp = cur.end_timestamp - timedelta(seconds=cur.duration_s)
+        current_phase, cur_end, cur_duration = phases[i]
+        next_phase = phases[i + 1][0]
+        if cur_end > next_phase.timestamp:
+            current_phase.end_timestamp = next_phase.timestamp
+            current_phase.timestamp = next_phase.timestamp - timedelta(seconds=cur_duration)
 
 
 def fetch_databricks_logs(
-    log_dir,
-    start: Optional[datetime] = None,
-    end: Optional[datetime] = None,
-) -> list:
+    log_dir: str | Path,
+    start: datetime | None = None,
+    end: datetime | None = None,
+) -> list[LogEvent]:
     """Walk a log directory, parse all three known stream types, and return
     a single time-sorted list of LogEvents, optionally filtered to a window."""
     log_dir = Path(log_dir)
-    events: list = []
+    events: list[LogEvent] = []
 
     for p in sorted(log_dir.iterdir()):
         if not p.is_file():
@@ -320,7 +325,7 @@ def fetch_databricks_logs(
         # so we match on the base name alone, not a suffix.
         name = p.name
         base = name.split("__", 1)[1] if "__" in name else name
-        if base.startswith("log4j-") and (base.endswith(".log") or base.endswith(".log.gz")):
+        if base.startswith("log4j-") and base.endswith((".log", ".log.gz")):
             events.extend(parse_log4j_file(p))
         elif base.startswith("stdout"):
             events.extend(parse_stdout_file(p))
@@ -344,7 +349,7 @@ def _parse_iso(s: str) -> datetime:
     return datetime.fromisoformat(s)
 
 
-def main(argv) -> int:
+def main(argv: Sequence[str]) -> int:
     ap = argparse.ArgumentParser(
         description="Parse Databricks job logs into normalized events."
     )

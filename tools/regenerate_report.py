@@ -18,23 +18,40 @@ to /Users/boberit/Downloads/logs.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import TypedDict, Union
 
 # Make sibling modules importable when running directly.
-_HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(_HERE.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import analyzer  # noqa: E402
-from databricks_logs import fetch_databricks_logs  # noqa: E402
-from spa import _generate_report_password, REPORTS_DIR  # noqa: E402
+import analyzer
+from analyzer import LogEntry, LogsData
+from databricks_logs import LogEvent, fetch_databricks_logs
+from spa import REPORTS_DIR, _generate_report_password
 
 
-def _find_report_by_hash(share_hash: str):
+class DatabricksSnapshot(TypedDict):
+    files_saved: int
+    bytes_saved: int
+
+
+class ReportMetadata(TypedDict, total=False):
+    share_hash: str
+    urls: list[str]
+    regenerated_at: str
+    databricks: DatabricksSnapshot
+
+
+CachedEntries = Union[LogsData, list[LogEntry]]
+
+
+def _find_report_by_hash(share_hash: str) -> tuple[Path, ReportMetadata] | None:
     for sprint_dir in sorted(Path(REPORTS_DIR).iterdir()):
         if not sprint_dir.is_dir():
             continue
@@ -44,34 +61,32 @@ def _find_report_by_hash(share_hash: str):
                 continue
             try:
                 data = json.loads(meta_path.read_text())
-            except Exception:
+            except (OSError, ValueError):
                 continue
             if data.get("share_hash") == share_hash:
                 return report_dir, data
-    return None, None
+    return None
 
 
-def _wrap_logs(entries):
-    return entries if isinstance(entries, dict) else {"content": entries}
+def _wrap_logs(cached_entries: CachedEntries) -> LogsData:
+    return cached_entries if isinstance(cached_entries, dict) else {"content": cached_entries}
 
 
-def _earliest_time(entries) -> str:
-    items = entries if isinstance(entries, list) else entries.get("content", [])
-    times = []
-    for e in items:
-        t = e.get("time") if isinstance(e, dict) else None
-        if not t:
+def _earliest_time(cached_entries: CachedEntries) -> str:
+    entry_list = cached_entries if isinstance(cached_entries, list) else cached_entries.get("content", [])
+    times: list[datetime] = []
+    for cached_entry in entry_list:
+        entry_time = cached_entry.get("time") if isinstance(cached_entry, dict) else None
+        if not entry_time:
             continue
-        try:
-            times.append(datetime.fromisoformat(t.replace("Z", "+00:00")))
-        except Exception:
-            pass
+        with contextlib.suppress(ValueError):
+            times.append(datetime.fromisoformat(entry_time.replace("Z", "+00:00")))
     if not times:
         return ""
     return min(times).strftime("%H:%M:%S")
 
 
-def main(argv: list) -> int:
+def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("share_hash", help="share_hash of the report to regenerate")
     ap.add_argument(
@@ -81,10 +96,11 @@ def main(argv: list) -> int:
     )
     args = ap.parse_args(argv)
 
-    report_dir, meta = _find_report_by_hash(args.share_hash)
-    if not report_dir:
+    found_report = _find_report_by_hash(args.share_hash)
+    if not found_report:
         print(f"error: no report found with share_hash {args.share_hash!r}", file=sys.stderr)
         return 1
+    report_dir, meta = found_report
 
     urls = meta.get("urls") or []
     if not urls:
@@ -96,10 +112,10 @@ def main(argv: list) -> int:
     print(f"  launches:     {len(urls)}")
 
     # Build inputs from cached launch JSONs -- no RP API calls.
-    logs_list: list = []
-    launch_labels: list = []
-    launch_ids: list = []
-    missing: list = []
+    logs_list: list[LogsData] = []
+    launch_labels: list[str] = []
+    launch_ids: list[str] = []
+    missing: list[str] = []
     for url in urls:
         launch_id = analyzer.extract_launch_id(url)
         cache_path = Path(analyzer.LOGS_DIR) / f"{launch_id}.json"
@@ -116,10 +132,10 @@ def main(argv: list) -> int:
         print(f"       (looked in {analyzer.LOGS_DIR})", file=sys.stderr)
         return 1
 
-    timings_list = [analyzer.analyze_timings(l) for l in logs_list]
-    detailed_timings_list = [analyzer.analyze_timings_detailed(l) for l in logs_list]
+    timings_list = [analyzer.analyze_timings(logs) for logs in logs_list]
+    detailed_timings_list = [analyzer.analyze_timings_detailed(logs) for logs in logs_list]
 
-    events: list = []
+    events: list[LogEvent] = []
     dbx_dir = args.dbx_logs
     if dbx_dir and os.path.isdir(dbx_dir):
         events = fetch_databricks_logs(dbx_dir)

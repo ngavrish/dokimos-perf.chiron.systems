@@ -9,36 +9,36 @@ See README.md for usage. The CLI entrypoint is `rp_perf_report.analyzer.main`;
 this module is runnable as `python -m rp_perf_report <urls>`.
 """
 
-from .analyzer import (  # noqa: F401  (re-exported for programmatic use)
-    main,
-    generate_html,
-    generate_comparison_html,
-    generate_multi_comparison_html,
-    generate_report_for_urls,
+from .analyzer import (
     analyze_timings,
     analyze_timings_detailed,
     fetch_logs_with_cache,
+    generate_comparison_html,
+    generate_html,
+    generate_multi_comparison_html,
+    generate_report_for_urls,
+    main,
     resolve_launch_id,
     serve_html,
 )
-from .spa import (  # noqa: F401
+from .spa import (
     serve_spa,
-    sprint_window_for,
     sprint_dir_name,
+    sprint_window_for,
 )
 
 __all__ = [
-    "main",
-    "generate_html",
-    "generate_comparison_html",
-    "generate_multi_comparison_html",
-    "generate_report_for_urls",
     "analyze_timings",
     "analyze_timings_detailed",
     "fetch_logs_with_cache",
+    "generate_comparison_html",
+    "generate_html",
+    "generate_multi_comparison_html",
+    "generate_report_for_urls",
+    "main",
     "resolve_launch_id",
     "serve_html",
     "serve_spa",
-    "sprint_window_for",
     "sprint_dir_name",
+    "sprint_window_for",
 ]

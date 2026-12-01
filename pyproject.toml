@@ -65,4 +65,8 @@ follow_imports = "silent"
 no_error_summary = true
 color_output = false
 exclude = ["^__init__\\.py$", "^__main__\\.py$"]
-files = ["analyze_rp_timings.py", "analyze_rp_timings_with_dd.py", "analyzer.py", "databricks_logs.py", "resource_metrics.py", "spa.py", "tools"]
+files = ["analyze_rp_timings.py", "analyze_rp_timings_with_dd.py", "analyzer.py", "databricks_logs.py", "http_open.py", "json_records.py", "resource_metrics.py", "spa.py", "tools"]
+
+[[tool.mypy.overrides]]
+module = ["json_records", "http_open", "analyze_rp_timings_with_dd"]
+disallow_any_expr = true

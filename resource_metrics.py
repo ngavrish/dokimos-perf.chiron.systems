@@ -29,7 +29,12 @@ import sys
 import time
 import urllib.parse
 import urllib.request
-from typing import Dict, List, Optional
+from typing import TYPE_CHECKING, TypedDict, Union
+
+from http_open import build_request, open_http
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 DD_SITE = os.environ.get("DISNEY_DD_SITE", "https://disneystreaming.datadoghq.com")
 
@@ -40,7 +45,7 @@ DEFAULT_SERVICES = ("ifp-service", "ads-ifp-portal-services")
 # Metric -> label. Only metrics that were verified to carry points for these
 # services are listed; adding a name that reports nothing produces an empty lane
 # in the report, which reads as "the service was idle" rather than "not collected".
-METRICS: Dict[str, str] = {
+METRICS: dict[str, str] = {
     "jvm.thread_count": "threads",
     "jvm.heap_memory": "heap_bytes",
     "jvm.non_heap_memory": "non_heap_bytes",
@@ -54,7 +59,24 @@ class DatadogAuthError(RuntimeError):
     pass
 
 
-def _auth_headers() -> Dict[str, str]:
+Points = list[list[float]]
+Lanes = dict[str, Union[Points, dict[str, str]]]
+ResourceSnapshot = TypedDict(
+    "ResourceSnapshot",
+    {"from": int, "to": int, "site": str, "services": dict[str, Lanes]},
+)
+
+
+class DatadogSeries(TypedDict, total=False):
+    pointlist: list[list[float | None]]
+
+
+class DatadogQueryResponse(TypedDict, total=False):
+    errors: list[str]
+    series: list[DatadogSeries]
+
+
+def _auth_headers() -> dict[str, str]:
     token = os.environ.get("DISNEY_DD_LOGS_TOKEN", "").strip()
     if token:
         return {"Authorization": f"Bearer {token}"}
@@ -68,32 +90,32 @@ def _auth_headers() -> Dict[str, str]:
     )
 
 
-def query_series(query: str, from_ts: int, to_ts: int, timeout: int = 30) -> List[List[float]]:
+def query_series(query: str, from_ts: int, to_ts: int, timeout: int = 30) -> list[list[float]]:
     """Return [[epoch_ms, value], ...] for a Datadog timeseries query.
 
     An empty list means the query resolved but carried no points - a real answer
     (nothing was reporting) rather than a failure, so it is not raised.
     """
     params = urllib.parse.urlencode({"from": from_ts, "to": to_ts, "query": query})
-    req = urllib.request.Request(f"{DD_SITE}/api/v1/query?{params}")
+    req = build_request(f"{DD_SITE}/api/v1/query?{params}")
     for key, value in _auth_headers().items():
         req.add_header(key, value)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        payload = json.loads(resp.read().decode())
+    with open_http(req, timeout=timeout) as resp:
+        payload: DatadogQueryResponse = json.loads(resp.read().decode())
     if payload.get("errors"):
         raise RuntimeError(f"Datadog rejected {query!r}: {payload['errors']}")
     series = payload.get("series") or []
     if not series:
         return []
-    return [[p[0], p[1]] for p in series[0].get("pointlist", []) if p[1] is not None]
+    return [[point[0], point[1]] for point in series[0].get("pointlist", []) if point[0] is not None and point[1] is not None]
 
 
 def collect(
-    services=DEFAULT_SERVICES,
-    from_ts: Optional[int] = None,
-    to_ts: Optional[int] = None,
-    env: Optional[str] = None,
-) -> dict:
+    services: Sequence[str] = DEFAULT_SERVICES,
+    from_ts: int | None = None,
+    to_ts: int | None = None,
+    env: str | None = None,
+) -> ResourceSnapshot:
     """Pull every metric for every service over one window.
 
     Shaped as {service: {label: [[ts_ms, value], ...]}} so a caller can drop a
@@ -101,33 +123,37 @@ def collect(
     """
     to_ts = int(to_ts or time.time())
     from_ts = int(from_ts or to_ts - 3600)
-    scope = f"service:{{svc}}" + (f",env:{env}" if env else "")
+    scope = "service:{svc}" + (f",env:{env}" if env else "")
 
-    out = {"from": from_ts, "to": to_ts, "site": DD_SITE, "services": {}}
+    snapshot: ResourceSnapshot = {"from": from_ts, "to": to_ts, "site": DD_SITE, "services": {}}
     for svc in services:
-        lanes: Dict[str, list] = {}
+        lanes: Lanes = {}
+        errors: dict[str, str] = {}
         for metric, label in METRICS.items():
             query = f"avg:{metric}{{{scope.format(svc=svc)}}}"
             try:
                 lanes[label] = query_series(query, from_ts, to_ts)
-            except Exception as exc:  # one bad lane must not lose the rest
+            except (OSError, ValueError, RuntimeError) as exc:
                 lanes[label] = []
-                lanes.setdefault("_errors", {})[label] = str(exc)[:200]
-        out["services"][svc] = lanes
-    return out
+                lanes.setdefault("_errors", errors)
+                errors[label] = str(exc)[:200]
+        snapshot["services"][svc] = lanes
+    return snapshot
 
 
-def summarise(data: dict) -> List[str]:
+def summarise(snapshot: ResourceSnapshot) -> list[str]:
     """One line per service per lane: min, max and the drift across the window.
 
     Drift is the point of the whole thing - a pool that ends far above where it
     started is the shape worth looking at.
     """
     lines = []
-    for svc, lanes in data.get("services", {}).items():
+    for svc, lanes in snapshot.get("services", {}).items():
         lines.append(f"{svc}:")
         for label, points in lanes.items():
             if label.startswith("_"):
+                continue
+            if isinstance(points, dict):
                 continue
             values = [p[1] for p in points]
             if not values:
@@ -141,7 +167,7 @@ def summarise(data: dict) -> List[str]:
     return lines
 
 
-def main(argv=None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Pull JVM resource series from Datadog.")
     ap.add_argument("--minutes", type=int, default=60, help="window size, ending now")
     ap.add_argument("--from", dest="from_ts", type=int, help="epoch seconds")
