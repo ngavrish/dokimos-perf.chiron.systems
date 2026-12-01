@@ -137,11 +137,11 @@ def parse_log4j_file(path: Path) -> Iterator[LogEvent]:
         yield current
 
 
-def _filename_default_ts(name: str) -> datetime | None:
+def _filename_default_ts(filename: str) -> datetime | None:
     """If the filename embeds an hour (stdout--YYYY-MM-DD--HH-MM.txt), return
     that as a UTC datetime to seed latest_ts. Used as a coarse fallback for
     untimestamped phase markers in files that lack any inline anchor."""
-    m = HOURLY_FILE_RE.match(name)
+    m = HOURLY_FILE_RE.match(filename)
     if not m:
         return None
     yr, mo, dd, hh, mm = (int(x) for x in m.groups())

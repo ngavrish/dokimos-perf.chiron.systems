@@ -2064,15 +2064,15 @@ def _analyze_timings_with_key(logs_data: LogsData, payload_key: str) -> Timings:
     return endpoint_timings
 
 
-def _check_key_in_payload(payload: dict[str, object], key: str) -> bool:
+def _check_key_in_payload(payload: dict[str, object], dotted_key: str) -> bool:
     """Check if key exists in payload (supports nested keys with dot notation)."""
-    if '.' in key:
-        parts = key.split('.', 1)
+    if '.' in dotted_key:
+        parts = dotted_key.split('.', 1)
         nested = payload.get(parts[0])
         if isinstance(nested, dict):
             return _check_key_in_payload(nested, parts[1])
         return False
-    return key in payload
+    return dotted_key in payload
 
 
 def _normalize_payload(payload: dict[str, object]) -> str:
@@ -3479,11 +3479,11 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
             if len(group) == 1:
                 return {**group[0], 'count': 1}
             loggers_seen: list[str] = []
-            seen: set[str] = set()
+            loggers_in_group: set[str] = set()
             for g in group:
-                if g['logger'] not in seen:
+                if g['logger'] not in loggers_in_group:
                     loggers_seen.append(g['logger'])
-                    seen.add(g['logger'])
+                    loggers_in_group.add(g['logger'])
             return {
                 'ts_ms':    group[0]['ts_ms'],
                 'logger':   f"burst (\u00d7{len(group)})",
@@ -3499,10 +3499,10 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
         for i, logs in enumerate(logs_list):
             log_entries = logs.get('content', logs.get('items', []))
             launch_times: list[datetime] = []
-            for entry in log_entries:
-                if not isinstance(entry, dict):
+            for log_entry in log_entries:
+                if not isinstance(log_entry, dict):
                     continue
-                entry_time = _parse_rp_timestamp(entry.get('time'))
+                entry_time = _parse_rp_timestamp(log_entry.get('time'))
                 if entry_time is not None:
                     launch_times.append(entry_time)
             if not launch_times:
@@ -4811,7 +4811,7 @@ def serve_html(html_content: str) -> None:
             self.end_headers()
             self.wfile.write(html_content.encode())
 
-        def log_message(self, message_format: str, *args: object) -> None:
+        def log_message(self, message_format: str, *format_args: object) -> None:
             pass
 
     class ReuseAddrTCPServer(socketserver.TCPServer):

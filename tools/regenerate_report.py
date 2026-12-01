@@ -73,10 +73,10 @@ def _wrap_logs(cached_entries: CachedEntries) -> LogsData:
 
 
 def _earliest_time(cached_entries: CachedEntries) -> str:
-    items = cached_entries if isinstance(cached_entries, list) else cached_entries.get("content", [])
+    entry_list = cached_entries if isinstance(cached_entries, list) else cached_entries.get("content", [])
     times: list[datetime] = []
-    for entry in items:
-        entry_time = entry.get("time") if isinstance(entry, dict) else None
+    for cached_entry in entry_list:
+        entry_time = cached_entry.get("time") if isinstance(cached_entry, dict) else None
         if not entry_time:
             continue
         with contextlib.suppress(ValueError):

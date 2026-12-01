@@ -58,30 +58,30 @@ def main() -> None:
     with open(SUMMARY) as summary_file:
         summary_rows = json.load(summary_file)
     client = spa.dbx_client(ENV)
-    todo = [r for r in summary_rows if r["status"] != "ok"]
-    log(f"deep re-check of {len(todo)} non-ok jobs, scanning up to {LIMIT} runs each")
-    for i, row in enumerate(todo, 1):
+    pending_rows = [summary_row for summary_row in summary_rows if summary_row["status"] != "ok"]
+    log(f"deep re-check of {len(pending_rows)} non-ok jobs, scanning up to {LIMIT} runs each")
+    for i, row in enumerate(pending_rows, 1):
         name, jid = row["name"], int(row["job_id"])
-        log(f"[{i}/{len(todo)}] {name}")
+        log(f"[{i}/{len(pending_rows)}] {name}")
         try:
-            r = deep_pick(client, jid)
-            if not r:
+            picked = deep_pick(client, jid)
+            if not picked:
                 row["status"] = f"no log-bearing run in last {LIMIT}"
                 _save(summary_rows)
                 continue
-            download = spa.dbx_download_run_logs(ENV, r["run_id"])
-            d = download.get("dir")
-            if not d:
+            download = spa.dbx_download_run_logs(ENV, picked["run_id"])
+            log_dir = download.get("dir")
+            if not log_dir:
                 row["status"] = "empty download"
                 _save(summary_rows)
                 continue
             dest = os.path.join(OUT, name)
             shutil.rmtree(dest, ignore_errors=True)
-            shutil.move(d, dest)
+            shutil.move(log_dir, dest)
             ev = fetch_databricks_logs(dest)
             row.update({
-                "run_id": str(r["run_id"]),
-                "run_window": f'{spa.epoch_ms_to_iso(r["start_ms"])} -> {spa.epoch_ms_to_iso(r.get("end_ms"))}',
+                "run_id": str(picked["run_id"]),
+                "run_window": f'{spa.epoch_ms_to_iso(picked["start_ms"])} -> {spa.epoch_ms_to_iso(picked.get("end_ms"))}',
                 "bytes": download.get("total_bytes", 0), "files": len(download.get("files") or []),
                 "events": len(ev),
                 "business_events": sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS)),
@@ -90,7 +90,7 @@ def main() -> None:
                 "status": "ok",
             })
             log(f"    FOUND: {row['bytes']//1024} KB, {row['events']} events, "
-                f"business={row['business_events']} phase={row['phase_events']} run {r['run_id']}")
+                f"business={row['business_events']} phase={row['phase_events']} run {picked['run_id']}")
         except (OSError, ValueError, KeyError) as exc:
             row["status"] = f"ERROR: {type(exc).__name__}: {exc}"
             log(f"    {row['status']}")

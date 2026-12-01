@@ -36,19 +36,23 @@ class RunScore(TypedDict, total=False):
     start: str | None
 
 
-class ManifestRow(TypedDict, total=False):
-    env: str
-    name: str
-    job_id: str
-    run_id: str
-    run_start: str | None
-    scanned_runs: int
-    bytes: int
-    events: int
-    business_events: int
-    phase_events: int
-    fixture_dir: str
-    status: str
+ManifestRow = TypedDict(
+    "ManifestRow",
+    {
+        "env": str,
+        "name": str,
+        "job_id": str,
+        "run_id": str,
+        "run_start": str | None,
+        "scanned_runs": int,
+        "bytes": int,
+        "events": int,
+        "business_events": int,
+        "phase_events": int,
+        "fixture_dir": str,
+        "status": str,
+    }, total=False,
+)
 
 
 def log(message: str) -> None:
@@ -64,28 +68,28 @@ def candidates() -> list[tuple[str, int, str]]:
                 summary_rows = json.load(summary_file)
         except (OSError, ValueError):
             continue
-        for r in summary_rows:
-            if r["status"] != "ok":
+        for summary_row in summary_rows:
+            if summary_row["status"] != "ok":
                 continue
-            nm = r["name"]
-            if r.get("business_events", 0) > 0 or any(f in nm for f in FAMILIES):
-                key = (env, r["job_id"])
+            nm = summary_row["name"]
+            if summary_row.get("business_events", 0) > 0 or any(f in nm for f in FAMILIES):
+                key = (env, summary_row["job_id"])
                 if key not in seen:
                     seen.add(key)
-                    out.append((env, int(r["job_id"]), nm))
+                    out.append((env, int(summary_row["job_id"]), nm))
     return out
 
 def score(env: str, run_id: int) -> RunScore | None:
     """Download a run's logs, return (business, phase, events, bytes, tmpdir) or None."""
     download = spa.dbx_download_run_logs(env, run_id)
-    d = download.get("dir")
-    if not d:
+    log_dir = download.get("dir")
+    if not log_dir:
         return None
-    ev = fetch_databricks_logs(d)
+    ev = fetch_databricks_logs(log_dir)
     biz = sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS))
     ph = sum(1 for e in ev if e.level == "PHASE")
     return {"business": biz, "phase": ph, "events": len(ev),
-            "bytes": download.get("total_bytes", 0), "dir": d, "run_id": str(run_id)}
+            "bytes": download.get("total_bytes", 0), "dir": log_dir, "run_id": str(run_id)}
 
 def main() -> None:
     os.makedirs(FIX, exist_ok=True)
@@ -97,23 +101,23 @@ def main() -> None:
         client = spa.dbx_client(env)
         best: RunScore | None = None
         scanned = 0
-        for br in itertools.islice(client.jobs.list_runs(job_id=jid, expand_tasks=False), MAXRUNS):
-            if br.start_time is None:
+        for base_run in itertools.islice(client.jobs.list_runs(job_id=jid, expand_tasks=False), MAXRUNS):
+            if base_run.start_time is None:
                 continue
             try:
-                if not spa.dbx_run_targets(client, br.run_id):
+                if not spa.dbx_run_targets(client, base_run.run_id):
                     continue
             except OSError:
                 continue
             scanned += 1
             try:
-                s = score(env, br.run_id)
+                s = score(env, base_run.run_id)
             except (OSError, ValueError, KeyError) as exc:
-                log(f"    run {br.run_id} score err: {type(exc).__name__}")
+                log(f"    run {base_run.run_id} score err: {type(exc).__name__}")
                 continue
             if not s:
                 continue
-            s["start"] = spa.epoch_ms_to_iso(br.start_time)
+            s["start"] = spa.epoch_ms_to_iso(base_run.start_time)
             if best is None or (s["business"], s["bytes"]) > (best["business"], best["bytes"]):
                 if best:
                     shutil.rmtree(best["dir"], ignore_errors=True)
