@@ -144,8 +144,8 @@ def _filename_default_ts(filename: str) -> datetime | None:
     filename_match = HOURLY_FILE_RE.match(filename)
     if not filename_match:
         return None
-    yr, mo, dd, hh, mm = (int(x) for x in filename_match.groups())
-    return datetime(yr, mo, dd, hh, mm, 0, tzinfo=timezone.utc)
+    year, month, day, hour, minute = (int(digits) for digits in filename_match.groups())
+    return datetime(year, month, day, hour, minute, 0, tzinfo=timezone.utc)
 
 
 def _scan_anchors(lines: list[str]) -> tuple[list[int], list[datetime]]:

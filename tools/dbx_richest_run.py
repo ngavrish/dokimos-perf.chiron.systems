@@ -86,9 +86,9 @@ def score(env: str, run_id: int) -> RunScore | None:
     if not log_dir:
         return None
     log_events = fetch_databricks_logs(log_dir)
-    biz = sum(1 for e in log_events if e.level != "PHASE" and e.logger.startswith(BUSINESS))
-    ph = sum(1 for e in log_events if e.level == "PHASE")
-    return {"business": biz, "phase": ph, "events": len(log_events),
+    business_count = sum(1 for log_event in log_events if log_event.level != "PHASE" and log_event.logger.startswith(BUSINESS))
+    phase_count = sum(1 for log_event in log_events if log_event.level == "PHASE")
+    return {"business": business_count, "phase": phase_count, "events": len(log_events),
             "bytes": download.get("total_bytes", 0), "dir": log_dir, "run_id": str(run_id)}
 
 def main() -> None:

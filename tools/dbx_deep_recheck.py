@@ -61,8 +61,8 @@ def main() -> None:
     pending_rows = [summary_row for summary_row in summary_rows if summary_row["status"] != "ok"]
     log(f"deep re-check of {len(pending_rows)} non-ok jobs, scanning up to {LIMIT} runs each")
     for position, survey_row in enumerate(pending_rows, 1):
-        name, jid = survey_row["name"], int(survey_row["job_id"])
-        log(f"[{position}/{len(pending_rows)}] {name}")
+        job_name, jid = survey_row["name"], int(survey_row["job_id"])
+        log(f"[{position}/{len(pending_rows)}] {job_name}")
         try:
             picked = deep_pick(client, jid)
             if not picked:
@@ -75,7 +75,7 @@ def main() -> None:
                 survey_row["status"] = "empty download"
                 _save(summary_rows)
                 continue
-            dest = os.path.join(OUT, name)
+            dest = os.path.join(OUT, job_name)
             shutil.rmtree(dest, ignore_errors=True)
             shutil.move(log_dir, dest)
             ev = fetch_databricks_logs(dest)
