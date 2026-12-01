@@ -62,9 +62,6 @@ from http_open import build_request, open_http
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-# The directory is named dokimos-perf.chiron.systems on disk while the package
-# answers to rp_perf_report, so import by relative path first and fall back to
-# the sibling module name when run as a script.
 try:
     from .resource_metrics import ResourceSnapshot
     from .resource_metrics import collect as collect_resources
@@ -1547,7 +1544,6 @@ class LaunchTiming(TypedDict, total=False):
 
 
 def _parse_rp_timestamp(timestamp_text: str | None) -> datetime | None:
-    """Parse a Report Portal ISO timestamp; None when absent or malformed."""
     if not timestamp_text:
         return None
     try:
@@ -2067,10 +2063,10 @@ def _analyze_timings_with_key(logs_data: LogsData, payload_key: str) -> Timings:
 def _check_key_in_payload(payload: dict[str, object], dotted_key: str) -> bool:
     """Check if key exists in payload (supports nested keys with dot notation)."""
     if '.' in dotted_key:
-        parts = dotted_key.split('.', 1)
-        nested = payload.get(parts[0])
+        key_parts = dotted_key.split('.', 1)
+        nested = payload.get(key_parts[0])
         if isinstance(nested, dict):
-            return _check_key_in_payload(nested, parts[1])
+            return _check_key_in_payload(nested, key_parts[1])
         return False
     return dotted_key in payload
 
@@ -2718,14 +2714,14 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
     dd_enabled = bool(DD_API_KEY and DD_APP_KEY)
     # Structure: endpoint -> launch_idx -> list of traces
     dd_traces_by_endpoint_launch: defaultdict[str, defaultdict[int, list[DdTraceWithPayload]]] = defaultdict(lambda: defaultdict(list))
-    all_dd_traces: list[DdTrace] = []  # Store all traces for filtering
+    all_dd_traces: list[DdTrace] = []
 
     if dd_enabled and detailed_timings_list:
         print("Fetching Datadog traces for slow requests (> 3s)...")
 
         # Find the time range covering all slow requests and collect slow request info per launch
         all_timestamps: list[datetime] = []
-        slow_requests_by_launch: defaultdict[int, list[SlowRequestAt]] = defaultdict(list)  # launch_idx -> list of {endpoint, timestamp, duration, payload}
+        slow_requests_by_launch: defaultdict[int, list[SlowRequestAt]] = defaultdict(list)
 
         for launch_idx, detailed in enumerate(detailed_timings_list):
             for endpoint, data in detailed.items():
@@ -2741,7 +2737,7 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
                         })
 
         # Calculate time ranges for each launch
-        launch_time_ranges: dict[int, tuple[datetime, datetime]] = {}  # launch_idx -> (min_time, max_time)
+        launch_time_ranges: dict[int, tuple[datetime, datetime]] = {}
         for launch_idx, slow_reqs in slow_requests_by_launch.items():
             if slow_reqs:
                 times = [sr['timestamp'] for sr in slow_reqs]

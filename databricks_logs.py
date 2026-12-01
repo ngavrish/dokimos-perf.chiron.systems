@@ -43,8 +43,8 @@ class LogEvent:
     logger: str
     message: str
     approx: bool = False                      # True if timestamp inferred from nearby anchor
-    end_timestamp: datetime | None = None  # PHASE intervals: completion time
-    duration_s: float | None = None        # PHASE intervals: known duration from log line
+    end_timestamp: datetime | None = None
+    duration_s: float | None = None
 
     def to_dict(self) -> dict[str, str | bool | float]:
         event_fields: dict[str, str | bool | float] = {
@@ -141,10 +141,10 @@ def _filename_default_ts(filename: str) -> datetime | None:
     """If the filename embeds an hour (stdout--YYYY-MM-DD--HH-MM.txt), return
     that as a UTC datetime to seed latest_ts. Used as a coarse fallback for
     untimestamped phase markers in files that lack any inline anchor."""
-    m = HOURLY_FILE_RE.match(filename)
-    if not m:
+    filename_match = HOURLY_FILE_RE.match(filename)
+    if not filename_match:
         return None
-    yr, mo, dd, hh, mm = (int(x) for x in m.groups())
+    yr, mo, dd, hh, mm = (int(x) for x in filename_match.groups())
     return datetime(yr, mo, dd, hh, mm, 0, tzinfo=timezone.utc)
 
 
@@ -180,7 +180,7 @@ def _nearest_ts(
     if not line_idx:
         return fallback
     pos = bisect.bisect_left(line_idx, idx)
-    best: tuple[int, datetime] | None = None  # (distance, ts)
+    best: tuple[int, datetime] | None = None
     if pos > 0:
         best = (abs(idx - line_idx[pos - 1]), ts_list[pos - 1])
     if pos < len(line_idx):

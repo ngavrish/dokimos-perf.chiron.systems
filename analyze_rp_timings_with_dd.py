@@ -16,9 +16,6 @@ tabbed comparison, etc.).
 import os
 import sys
 
-# This file lives *inside* the rp_perf_report package directory. To import the
-# package by its top-level name we add the package's parent directory (~/work,
-# or wherever the package was placed) to sys.path.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from rp_perf_report.analyzer import main as _main
 

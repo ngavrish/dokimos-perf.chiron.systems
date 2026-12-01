@@ -71,12 +71,12 @@ def candidates() -> list[tuple[str, int, str]]:
         for summary_row in summary_rows:
             if summary_row["status"] != "ok":
                 continue
-            nm = summary_row["name"]
-            if summary_row.get("business_events", 0) > 0 or any(f in nm for f in FAMILIES):
-                key = (env, summary_row["job_id"])
-                if key not in seen:
-                    seen.add(key)
-                    out.append((env, int(summary_row["job_id"]), nm))
+            job_name = summary_row["name"]
+            if summary_row.get("business_events", 0) > 0 or any(family in job_name for family in FAMILIES):
+                job_key = (env, summary_row["job_id"])
+                if job_key not in seen:
+                    seen.add(job_key)
+                    out.append((env, int(summary_row["job_id"]), job_name))
     return out
 
 def score(env: str, run_id: int) -> RunScore | None:
@@ -85,10 +85,10 @@ def score(env: str, run_id: int) -> RunScore | None:
     log_dir = download.get("dir")
     if not log_dir:
         return None
-    ev = fetch_databricks_logs(log_dir)
-    biz = sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS))
-    ph = sum(1 for e in ev if e.level == "PHASE")
-    return {"business": biz, "phase": ph, "events": len(ev),
+    log_events = fetch_databricks_logs(log_dir)
+    biz = sum(1 for e in log_events if e.level != "PHASE" and e.logger.startswith(BUSINESS))
+    ph = sum(1 for e in log_events if e.level == "PHASE")
+    return {"business": biz, "phase": ph, "events": len(log_events),
             "bytes": download.get("total_bytes", 0), "dir": log_dir, "run_id": str(run_id)}
 
 def main() -> None:
@@ -111,19 +111,19 @@ def main() -> None:
                 continue
             scanned += 1
             try:
-                s = score(env, base_run.run_id)
+                richness = score(env, base_run.run_id)
             except (OSError, ValueError, KeyError) as exc:
                 log(f"    run {base_run.run_id} score err: {type(exc).__name__}")
                 continue
-            if not s:
+            if not richness:
                 continue
-            s["start"] = spa.epoch_ms_to_iso(base_run.start_time)
-            if best is None or (s["business"], s["bytes"]) > (best["business"], best["bytes"]):
+            richness["start"] = spa.epoch_ms_to_iso(base_run.start_time)
+            if best is None or (richness["business"], richness["bytes"]) > (best["business"], best["bytes"]):
                 if best:
                     shutil.rmtree(best["dir"], ignore_errors=True)
-                best = s
+                best = richness
             else:
-                shutil.rmtree(s["dir"], ignore_errors=True)
+                shutil.rmtree(richness["dir"], ignore_errors=True)
         if not best:
             log("    no scorable runs")
             manifest.append({"env": env, "name": name, "status": "no logs"})

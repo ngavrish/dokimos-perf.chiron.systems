@@ -359,10 +359,10 @@ def _analyze_timings_with_key(logs_data: LogsData, payload_key: str) -> Timings:
 def _check_key_in_payload(payload: dict[str, object], dotted_key: str) -> bool:
     """Check if key exists in payload (supports nested keys with dot notation)."""
     if '.' in dotted_key:
-        parts = dotted_key.split('.', 1)
-        nested = payload.get(parts[0])
+        key_parts = dotted_key.split('.', 1)
+        nested = payload.get(key_parts[0])
         if isinstance(nested, dict):
-            return _check_key_in_payload(nested, parts[1])
+            return _check_key_in_payload(nested, key_parts[1])
         return False
     return dotted_key in payload
 

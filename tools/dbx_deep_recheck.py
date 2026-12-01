@@ -60,26 +60,26 @@ def main() -> None:
     client = spa.dbx_client(ENV)
     pending_rows = [summary_row for summary_row in summary_rows if summary_row["status"] != "ok"]
     log(f"deep re-check of {len(pending_rows)} non-ok jobs, scanning up to {LIMIT} runs each")
-    for i, row in enumerate(pending_rows, 1):
-        name, jid = row["name"], int(row["job_id"])
-        log(f"[{i}/{len(pending_rows)}] {name}")
+    for position, survey_row in enumerate(pending_rows, 1):
+        name, jid = survey_row["name"], int(survey_row["job_id"])
+        log(f"[{position}/{len(pending_rows)}] {name}")
         try:
             picked = deep_pick(client, jid)
             if not picked:
-                row["status"] = f"no log-bearing run in last {LIMIT}"
+                survey_row["status"] = f"no log-bearing run in last {LIMIT}"
                 _save(summary_rows)
                 continue
             download = spa.dbx_download_run_logs(ENV, picked["run_id"])
             log_dir = download.get("dir")
             if not log_dir:
-                row["status"] = "empty download"
+                survey_row["status"] = "empty download"
                 _save(summary_rows)
                 continue
             dest = os.path.join(OUT, name)
             shutil.rmtree(dest, ignore_errors=True)
             shutil.move(log_dir, dest)
             ev = fetch_databricks_logs(dest)
-            row.update({
+            survey_row.update({
                 "run_id": str(picked["run_id"]),
                 "run_window": f'{spa.epoch_ms_to_iso(picked["start_ms"])} -> {spa.epoch_ms_to_iso(picked.get("end_ms"))}',
                 "bytes": download.get("total_bytes", 0), "files": len(download.get("files") or []),
@@ -89,11 +89,11 @@ def main() -> None:
                 "top_loggers": [f"{n}x {lg}" for lg, n in Counter(e.logger for e in ev).most_common(6)],
                 "status": "ok",
             })
-            log(f"    FOUND: {row['bytes']//1024} KB, {row['events']} events, "
-                f"business={row['business_events']} phase={row['phase_events']} run {picked['run_id']}")
+            log(f"    FOUND: {survey_row['bytes']//1024} KB, {survey_row['events']} events, "
+                f"business={survey_row['business_events']} phase={survey_row['phase_events']} run {picked['run_id']}")
         except (OSError, ValueError, KeyError) as exc:
-            row["status"] = f"ERROR: {type(exc).__name__}: {exc}"
-            log(f"    {row['status']}")
+            survey_row["status"] = f"ERROR: {type(exc).__name__}: {exc}"
+            log(f"    {survey_row['status']}")
         _save(summary_rows)
     log("DEEP RE-CHECK DONE")
 
