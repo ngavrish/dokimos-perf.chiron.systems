@@ -28,9 +28,9 @@ for manifest_entry in manifest:
     download = spa.dbx_download_run_logs(env, rid)
     if not download.get("dir"):
         manifest_entry["status"] = "re-pull empty"
-        print("EMPTY", env, manifest_entry["name"])
+        print("EMPTY", env, manifest_entry["job_name"])
         continue
-    safe = "".join(char if (char.isalnum() or char in "._-") else "_" for char in manifest_entry["name"])
+    safe = "".join(char if (char.isalnum() or char in "._-") else "_" for char in manifest_entry["job_name"])
     dest = os.path.join(FIX, f"{env}__{jid}__{safe}")
     shutil.rmtree(dest, ignore_errors=True)
     shutil.move(download["dir"], dest)

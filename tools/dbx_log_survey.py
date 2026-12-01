@@ -35,7 +35,7 @@ class PickedRun(TypedDict):
 
 class SurveyRow(TypedDict):
     job_id: str
-    name: str
+    job_name: str
     status: str | None
     run_id: str | None
     run_window: str | None
@@ -74,7 +74,7 @@ def main() -> None:
     survey_rows: list[SurveyRow] = []
     for i, j in enumerate(jobs, 1):
         name, jid = j["name"], int(j["job_id"])
-        survey_row: SurveyRow = {"job_id": j["job_id"], "name": name, "status": None,
+        survey_row: SurveyRow = {"job_id": j["job_id"], "job_name": name, "status": None,
                "run_id": None, "run_window": None, "bytes": 0, "files": 0,
                "events": 0, "business_events": 0, "phase_events": 0, "top_loggers": []}
         log(f"[{i}/{len(jobs)}] {name}")

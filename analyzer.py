@@ -1382,7 +1382,6 @@ class LogsPage(TypedDict, total=False):
 
 class LogsData(TypedDict, total=False):
     content: list[LogEntry]
-    items: list[LogEntry]
     page: LogsPage
 
 
@@ -3493,7 +3492,8 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
         # Lane 1: RP launches -- derive (start, end) per launch from log entries.
         rp_launches_data: list[TimelineLaunch] = []
         for i, logs in enumerate(logs_list):
-            log_entries = logs.get('content', logs.get('items', []))
+            raw_entries = logs.get('content', logs.get('items', []))
+            log_entries = raw_entries if isinstance(raw_entries, list) else []
             launch_times: list[datetime] = []
             for log_entry in log_entries:
                 if not isinstance(log_entry, dict):

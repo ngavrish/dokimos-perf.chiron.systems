@@ -38,7 +38,7 @@ class RunScore(TypedDict, total=False):
 
 class ManifestRow(TypedDict, total=False):
     env: str
-    name: str
+    job_name: str
     job_id: str
     run_id: str
     run_start: str | None
@@ -67,7 +67,7 @@ def candidates() -> list[tuple[str, int, str]]:
         for summary_row in summary_rows:
             if summary_row["status"] != "ok":
                 continue
-            job_name = summary_row["name"]
+            job_name = summary_row["job_name"]
             if summary_row.get("business_events", 0) > 0 or any(family in job_name for family in FAMILIES):
                 job_key = (env, summary_row["job_id"])
                 if job_key not in seen:
@@ -122,7 +122,7 @@ def main() -> None:
                 shutil.rmtree(richness["dir"], ignore_errors=True)
         if not best:
             log("    no scorable runs")
-            manifest.append({"env": env, "name": name, "status": "no logs"})
+            manifest.append({"env": env, "job_name": name, "status": "no logs"})
             _save(manifest)
             continue
         # Key the dir by env+job_id so different jobs that share a display name
@@ -131,7 +131,7 @@ def main() -> None:
         dest = os.path.join(FIX, f"{env}__{jid}__{safe}")
         shutil.rmtree(dest, ignore_errors=True)
         shutil.move(best["dir"], dest)
-        rec: ManifestRow = {"env": env, "name": name, "job_id": str(jid), "run_id": best["run_id"],
+        rec: ManifestRow = {"env": env, "job_name": name, "job_id": str(jid), "run_id": best["run_id"],
                "run_start": best["start"], "scanned_runs": scanned, "bytes": best["bytes"],
                "events": best["events"], "business_events": best["business"],
                "phase_events": best["phase"], "fixture_dir": os.path.relpath(dest, ROOT),
