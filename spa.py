@@ -33,16 +33,51 @@ Run with:
 """
 from __future__ import annotations
 
+import base64
+import contextlib
+import grp
 import http.server
+import io
+import itertools
 import json
+import math
 import os
+import pwd
+import random
 import re
 import secrets
+import shlex
+import shutil
 import socketserver
+import subprocess
 import sys
+import tempfile
+import threading
+import time
+import traceback
 import urllib.error
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from typing import TYPE_CHECKING, Protocol
+from urllib.parse import parse_qs, urlparse, urlsplit
 from zoneinfo import ZoneInfo
+
+from json_records import (
+    JsonObject,
+    JsonValue,
+    int_field,
+    list_field,
+    object_field,
+    object_list,
+    object_map,
+    string_list,
+    text_field,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # Import works in two modes:
 #   * package install (`python -m rp_perf_report`)  -> relative
@@ -51,14 +86,21 @@ try:
     from .analyzer import (
         PORT,
         REPORT_CSS_BASE,
+        ReportMeta,
         generate_report_for_urls,
     )
 except ImportError:
-    from analyzer import (  # type: ignore[no-redef]
+    from analyzer import (
         PORT,
         REPORT_CSS_BASE,
+        ReportMeta,
         generate_report_for_urls,
     )
+
+try:
+    from databricks.sdk import WorkspaceClient
+except ImportError:
+    WorkspaceClient = None
 
 # Allow a second instance (e.g. the regression surface) to bind its own port
 # without touching analyzer's default.
@@ -148,10 +190,10 @@ def _strip_base(path: str) -> str:
 # group_id -> one-time report password. IN MEMORY ONLY, never written to disk:
 # revealed once in the group view and dropped when the user leaves it (or on
 # process restart), matching the "shown once, never recoverable" report model.
-_group_report_passwords: dict = {}
+_group_report_passwords: dict[str, str] = {}
 # Pipeline ids the operator has cancelled; the runner reads this when its
 # container exits so a cancel is recorded as `cancelled`, not `failed`.
-_cancel_requested: set = set()
+_cancel_requested: set[str] = set()
 
 # Root for the Tests tab's file browser. Resolution order:
 #   1. DOKIMOS_TESTS_DIR env var (explicit override, prod uses this)
@@ -256,37 +298,47 @@ _API_PORTAL_FEATURES = [
 ]
 _REGRESSION_EXCLUDE = ["rollout_pending", "tdd", "known_bug", "perf"]
 
+@dataclass(frozen=True)
+class RegressionPreset:
+    label: str
+    paths: list[str]
+    env: str
+    parallel: int
+    exclude: list[str]
+    scenario_retry: int | None = None
+
+
 # preset id -> label, suite paths (relative to TESTS_DIR), default env, default
 # parallel. "paths" are directories or explicit feature files.
-REGRESSION_PRESETS = {
-    "ui_portal": {
-        "label": "UI — IFP Portal",
-        "paths": [os.path.join("tests", "ui_tests")],
-        "env": "local",
-        "parallel": 3,
-        "exclude": ["wip"] + _REGRESSION_EXCLUDE,
-    },
-    "api_portal": {
-        "label": "API — IFP Portal",
-        "paths": [os.path.join("tests", "api_tests", f) for f in _API_PORTAL_FEATURES],
-        "env": "local",
-        "parallel": 3,
-        "exclude": _REGRESSION_EXCLUDE,
-    },
-    "api_service": {
-        "label": "API — IFP service (ifp, o1, …)",
-        "paths": [os.path.join("tests", "api_tests")],
-        "env": "uat",
-        "parallel": 3,
-        "exclude": _REGRESSION_EXCLUDE,
-    },
-    "data": {
-        "label": "Data tests",
-        "paths": [os.path.join("tests", "data_tests")],
-        "env": "uat",
-        "parallel": 3,
-        "exclude": _REGRESSION_EXCLUDE,
-    },
+REGRESSION_PRESETS: dict[str, RegressionPreset] = {
+    "ui_portal": RegressionPreset(
+        label="UI — IFP Portal",
+        paths=[os.path.join("tests", "ui_tests")],
+        env="local",
+        parallel=3,
+        exclude=["wip", *_REGRESSION_EXCLUDE],
+    ),
+    "api_portal": RegressionPreset(
+        label="API — IFP Portal",
+        paths=[os.path.join("tests", "api_tests", feature_name) for feature_name in _API_PORTAL_FEATURES],
+        env="local",
+        parallel=3,
+        exclude=_REGRESSION_EXCLUDE,
+    ),
+    "api_service": RegressionPreset(
+        label="API — IFP service (ifp, o1, …)",
+        paths=[os.path.join("tests", "api_tests")],
+        env="uat",
+        parallel=3,
+        exclude=_REGRESSION_EXCLUDE,
+    ),
+    "data": RegressionPreset(
+        label="Data tests",
+        paths=[os.path.join("tests", "data_tests")],
+        env="uat",
+        parallel=3,
+        exclude=_REGRESSION_EXCLUDE,
+    ),
 }
 DEFAULT_REGRESSION_PRESET = "api_service"
 
@@ -297,31 +349,31 @@ DEFAULT_REGRESSION_PRESET = "api_service"
 # full-catalog data validators — the runtime-expanded end-to-end targeting
 # fidelity sweeps (one scenario per O1 product / per line item). Same behavex
 # machinery as regression; only these suites are runnable here.
-DATA_VALIDATION_PRESETS = {
-    "all_lineitems": {
-        "label": "All line items — targeting fidelity",
-        "paths": [os.path.join(
+DATA_VALIDATION_PRESETS: dict[str, RegressionPreset] = {
+    "all_lineitems": RegressionPreset(
+        label="All line items — targeting fidelity",
+        paths=[os.path.join(
             "tests", "ui_tests", "lineitem_end_to_end_targeting",
             "lineitem_end_to_end_targeting.feature",
         )],
-        "env": "local",
-        "parallel": 3,
-        "exclude": _REGRESSION_EXCLUDE,
+        env="local",
+        parallel=3,
+        exclude=_REGRESSION_EXCLUDE,
         # A validation FAIL is a real defect, not flake — run once, no retry.
-        "scenario_retry": 1,
-    },
-    "all_o1_products": {
-        "label": "All O1 products — targeting fidelity",
-        "paths": [os.path.join(
+        scenario_retry=1,
+    ),
+    "all_o1_products": RegressionPreset(
+        label="All O1 products — targeting fidelity",
+        paths=[os.path.join(
             "tests", "ui_tests", "all_o1_products_targeting_tests",
             "o1_end_to_end_targeting.feature",
         )],
-        "env": "local",
-        "parallel": 3,
-        "exclude": _REGRESSION_EXCLUDE,
+        env="local",
+        parallel=3,
+        exclude=_REGRESSION_EXCLUDE,
         # A validation FAIL is a real defect, not flake — run once, no retry.
-        "scenario_retry": 1,
-    },
+        scenario_retry=1,
+    ),
 }
 DEFAULT_DATA_VALIDATION_PRESET = "all_lineitems"
 
@@ -380,7 +432,7 @@ EST_SEC_PER_SCENARIO = float(os.environ.get("DOKIMOS_EST_SEC_PER_SCENARIO", "15"
 EST_FIXED_OVERHEAD_SEC = float(os.environ.get("DOKIMOS_EST_FIXED_OVERHEAD_SEC", "40"))
 
 
-def _clamp_scenario_retry(val) -> int:
+def _clamp_scenario_retry(val: JsonValue) -> int:
     """Translate the Tests-panel 'Retries' field into an IFP_SCENARIO_RETRY
     value (max attempts per scenario; 1 = run once, no retry).
 
@@ -389,14 +441,16 @@ def _clamp_scenario_retry(val) -> int:
     forever (each retry re-runs the scenario + backoff)."""
     if val is None or (isinstance(val, str) and not val.strip()):
         return SCENARIO_RETRY_DEFAULT
+    if not isinstance(val, (str, int, float)):
+        return SCENARIO_RETRY_DEFAULT
     try:
         n = int(val)
-    except (TypeError, ValueError):
+    except ValueError:
         return SCENARIO_RETRY_DEFAULT
     return max(1, min(SCENARIO_RETRY_CEILING, n))
 
 
-def _clamp_max_runtime_sec(min_val) -> int:
+def _clamp_max_runtime_sec(min_val: JsonValue) -> int:
     """Translate the Tests-panel 'Max runtime (min)' field into seconds.
 
     Blank/garbage -> the MAX_RUNTIME_SEC default. Anything supplied is clamped
@@ -404,9 +458,11 @@ def _clamp_max_runtime_sec(min_val) -> int:
     watchdog or pin the single-slot queue for days."""
     if min_val is None or (isinstance(min_val, str) and not min_val.strip()):
         return MAX_RUNTIME_SEC
+    if not isinstance(min_val, (str, int, float)):
+        return MAX_RUNTIME_SEC
     try:
         m = int(min_val)
-    except (TypeError, ValueError):
+    except ValueError:
         return MAX_RUNTIME_SEC
     m = max(1, min(MAX_RUNTIME_CEILING_MIN, m))
     return m * 60
@@ -415,26 +471,24 @@ def _clamp_max_runtime_sec(min_val) -> int:
 # append, so an unbounded `logs` array (chatty container) bloats the file and
 # slows every save. Keep the head (creation/context) + the most recent tail.
 MAX_LOG_LINES = int(os.environ.get("DOKIMOS_MAX_LOG_LINES", "4000"))
+LOG_HEAD_LINES = 50
 
 # Where in the InventoryForecasting tree the perf Dockerfile + README live.
 # We auto-discover by scanning, but this constant is the documented spot.
 _DOCKERFILE_BASENAMES = ("Dockerfile",)
+DOCKERFILE_ANCESTOR_DEPTH = 8
 _DOCKER_README_BASENAMES = ("README.md", "Readme.md", "readme.md")
 
 # Persistence write lock -- pipeline runner threads and the scheduler can
 # race on _save_pipelines() otherwise.
-_PIPELINES_LOCK = None  # lazily initialised on first use to avoid import-time threading
+_PIPELINES_LOCK = threading.Lock()
 
 
-def _pipelines_lock():
-    global _PIPELINES_LOCK
-    if _PIPELINES_LOCK is None:
-        import threading
-        _PIPELINES_LOCK = threading.Lock()
+def _pipelines_lock() -> threading.Lock:
     return _PIPELINES_LOCK
 
 
-_DOCKER_HOST: str | None = None
+_DOCKER_HOST_CACHE: dict[str, str] = {}
 
 
 def _docker_host() -> str | None:
@@ -444,24 +498,26 @@ def _docker_host() -> str | None:
     ``~/.docker/desktop/docker.sock`` even when only the system socket is up
     (typical on Linux servers). Pipeline runs call docker via ``-H`` so they
     don't inherit a broken context from the SPA process."""
-    global _DOCKER_HOST
-    if _DOCKER_HOST is not None:
-        return _DOCKER_HOST
-    candidates = []
+    cached_host = _DOCKER_HOST_CACHE.get("host")
+    if cached_host is not None:
+        return cached_host
+    candidates: list[str] = []
     desktop = os.path.expanduser("~/.docker/desktop/docker.sock")
     if os.path.exists(desktop):
         candidates.append(f"unix://{desktop}")
     if os.path.exists("/var/run/docker.sock"):
         candidates.append("unix:///var/run/docker.sock")
-    _DOCKER_HOST = candidates[0] if candidates else None
-    return _DOCKER_HOST
+    if not candidates:
+        return None
+    _DOCKER_HOST_CACHE["host"] = candidates[0]
+    return candidates[0]
 
 
-def _docker_prefix(*args: str) -> list:
+def _docker_prefix(*docker_args: str) -> list[str]:
     host = _docker_host()
     if host:
-        return ["docker", "-H", host, *args]
-    return ["docker", *args]
+        return ["docker", "-H", host, *docker_args]
+    return ["docker", *docker_args]
 
 
 def _user_named_in_group(group: str) -> bool:
@@ -469,8 +525,6 @@ def _user_named_in_group(group: str) -> bool:
 
     Unlike ``os.getgroups()``, this reflects ``usermod -aG`` even when the
     SPA was started by systemd before the service was restarted."""
-    import grp
-    import pwd
     try:
         entry = grp.getgrnam(group)
     except KeyError:
@@ -479,14 +533,12 @@ def _user_named_in_group(group: str) -> bool:
     return user in entry.gr_mem
 
 
-def _wrap_docker_argv(docker_argv: list) -> list:
+def _wrap_docker_argv(docker_argv: list[str]) -> list[str]:
     """Wrap a **complete** ``docker …`` argv for ``sg docker`` when needed.
 
     Callers must pass the full command (including ``run``/``build`` args and
     image name). Never build the argv in pieces around this wrapper — partial
     wrapping is what caused ``docker run requires at least 1 argument``."""
-    import shlex
-    import shutil
 
     if shutil.which("sg") and _user_named_in_group("docker"):
         script = " ".join(shlex.quote(a) for a in docker_argv)
@@ -494,12 +546,12 @@ def _wrap_docker_argv(docker_argv: list) -> list:
     return docker_argv
 
 
-def _docker_run_argv(*subcommand_and_args: str) -> list:
+def _docker_run_argv(*subcommand_and_args: str) -> list[str]:
     """Build a subprocess argv for one docker invocation."""
     return _wrap_docker_argv(_docker_prefix(*subcommand_and_args))
 
 
-def _docker_subprocess_env(**extra: str) -> dict:
+def _docker_subprocess_env(**extra: str) -> dict[str, str]:
     env = dict(os.environ, **extra)
     host = _docker_host()
     if host:
@@ -507,7 +559,7 @@ def _docker_subprocess_env(**extra: str) -> dict:
     return env
 
 
-def _discover_docker_assets() -> dict:
+def _discover_docker_assets() -> dict[str, str | None]:
     """Walk TESTS_DIR for a Dockerfile + an adjacent README. Returns
     {'dockerfile': abs_path | None, 'readme': abs_path | None,
      'context_dir': abs_path | None, 'rel_root': abs_path | None}.
@@ -519,13 +571,14 @@ def _discover_docker_assets() -> dict:
     if not os.path.isdir(TESTS_DIR):
         return {"dockerfile": None, "readme": None, "context_dir": None, "rel_root": None}
     # Prefer perf/ subdir (canonical), fall back to anything under TESTS_DIR.
-    candidates = []
+    candidates: list[str] = []
     perf_dir = os.path.join(TESTS_DIR, "perf")
     if os.path.isdir(perf_dir):
         candidates.append(perf_dir)
     candidates.append(TESTS_DIR)
 
-    found_df, found_readme = None, None
+    found_df: str | None = None
+    found_readme: str | None = None
     for cand in candidates:
         for root, dirs, files in os.walk(cand):
             dirs[:] = [d for d in dirs if d not in _TESTS_SKIP_DIRS]
@@ -549,23 +602,23 @@ def _discover_docker_assets() -> dict:
 
     # Walk up from the Dockerfile until we find a pyproject.toml; that's the
     # documented `docker build` context root.
-    context_dir = None
+    context_dir: str | None = None
     if found_df:
-        p = os.path.dirname(found_df)
-        for _ in range(8):
-            if os.path.isfile(os.path.join(p, "pyproject.toml")):
-                context_dir = p
+        search_dir = os.path.dirname(found_df)
+        for _ in range(DOCKERFILE_ANCESTOR_DEPTH):
+            if os.path.isfile(os.path.join(search_dir, "pyproject.toml")):
+                context_dir = search_dir
                 break
-            new_p = os.path.dirname(p)
-            if new_p == p:
+            parent_dir = os.path.dirname(search_dir)
+            if parent_dir == search_dir:
                 break
-            p = new_p
+            search_dir = parent_dir
 
     return {"dockerfile": found_df, "readme": found_readme,
             "context_dir": context_dir, "rel_root": context_dir}
 
 
-def _build_docker_command(pipeline: dict, assets: dict) -> tuple:
+def _build_docker_command(pipeline: JsonObject, assets: dict[str, str | None]) -> tuple[list[str], str | None]:
     """Build the `docker run` argv from a pipeline record + discovered assets.
 
     Follows the documented invocation in the perf README: mount tests/.envrc
@@ -576,10 +629,11 @@ def _build_docker_command(pipeline: dict, assets: dict) -> tuple:
     # Stable container name so the runtime watchdog can `docker kill` it on timeout.
     argv = ["run", "--rm", "--name", f"dokimos-{pipeline['id']}"]
     # Mount the local .envrc so secrets aren't echoed via -e flags.
-    envrc_host = None
-    if assets.get("rel_root"):
+    envrc_host: str | None = None
+    rel_root = assets.get("rel_root")
+    if rel_root:
         envrc_candidate = os.path.join(
-            assets["rel_root"],
+            rel_root,
             "NAS_components", "InventoryForecasting", "tests", ".envrc",
         )
         if os.path.isfile(envrc_candidate):
@@ -589,28 +643,28 @@ def _build_docker_command(pipeline: dict, assets: dict) -> tuple:
 
     # Env vars from the pipeline config.
     env_pairs = [
-        ("ENV",                pipeline["env"]),
+        ("ENV",                text_field(pipeline, "env")),
         ("PARALLEL_THREADS",   str(pipeline["parallel"])),
         # Per-scenario retry budget, consumed by the suite's environment.py.
         ("IFP_SCENARIO_RETRY", str(pipeline.get("scenario_retry") or SCENARIO_RETRY_DEFAULT)),
     ]
     if pipeline.get("feature"):
-        env_pairs.append(("TESTS", pipeline["feature"]))
-    extras = (pipeline.get("tests") or "").strip()
+        env_pairs.append(("TESTS", text_field(pipeline, "feature")))
+    extras = text_field(pipeline, "tests").strip()
     if extras:
         # Whatever the user typed in the Tests filter field -- pass through
         # as raw behavex args. The entrypoint forwards BEHAVEX_EXTRA verbatim.
         env_pairs.append(("BEHAVEX_EXTRA", extras))
 
-    for k, v in env_pairs:
-        argv += ["-e", f"{k}={v}"]
+    for env_name, env_value in env_pairs:
+        argv += ["-e", f"{env_name}={env_value}"]
 
     argv.append(DOCKER_IMAGE)
     # Override the image's default CMD ["uat", "4"]: run_perf.sh takes ENV and
     # PARALLEL_THREADS as positional args ($1/$2) which take PRECEDENCE over the
     # -e env vars. Without this, the CMD defaults silently win and the run always
     # uses uat / 4 regardless of the Tests-panel selection.
-    argv += [pipeline["env"], str(pipeline["parallel"])]
+    argv += [text_field(pipeline, "env"), str(pipeline["parallel"])]
     return _docker_run_argv(*argv), envrc_host
 
 
@@ -625,123 +679,121 @@ def _ifp_rel(rel_under_ifp: str) -> str:
     return os.path.relpath(abs_path, _repo_root())
 
 
-def _iter_feature_files(rel_paths: list) -> list:
+def _iter_feature_files(rel_paths: list[str]) -> list[str]:
     """Expand preset paths (dirs or .feature files, relative to TESTS_DIR) into a
     concrete list of existing .feature files (absolute)."""
-    out = []
+    feature_files: list[str] = []
     for rel in rel_paths:
-        ap = os.path.join(TESTS_DIR, rel)
-        if os.path.isfile(ap) and ap.endswith(".feature"):
-            out.append(ap)
-        elif os.path.isdir(ap):
-            for root, _dirs, files in os.walk(ap):
+        absolute = os.path.join(TESTS_DIR, rel)
+        if os.path.isfile(absolute) and absolute.endswith(".feature"):
+            feature_files.append(absolute)
+        elif os.path.isdir(absolute):
+            for root, _dirs, files in os.walk(absolute):
                 if "rollout_pending" in root or "WIP" in root:
                     continue
-                for f in files:
-                    if f.endswith(".feature"):
-                        out.append(os.path.join(root, f))
-    return sorted(out)
+                feature_files.extend(os.path.join(root, file_name) for file_name in files if file_name.endswith(".feature"))
+    return sorted(feature_files)
 
 
-def _select_random_20(rel_paths: list, seed: int) -> tuple:
+RANDOM_SAMPLE_FRACTION = 0.20
+RANDOM_SEED_MODULUS = 100000
+
+
+class SeededSampler(random.Random):
+    pass
+
+
+def _select_random_20(rel_paths: list[str], seed: int) -> tuple[list[str], list[str]]:
     """Pick ~20% of scenarios per feature file (ceil, min 1) with a recorded
     seed. Returns (include_paths, log_lines). include_paths are `repo-relative
     file:line` targets for behavex --include-paths."""
-    import math
-    import random as _random
-    rnd = _random.Random(seed)
-    includes, log = [], []
-    for ap in _iter_feature_files(rel_paths):
+    rnd = SeededSampler(seed)
+    includes: list[str] = []
+    selection_log: list[str] = []
+    for feature_path in _iter_feature_files(rel_paths):
         try:
-            with open(ap, encoding="utf-8", errors="replace") as source_file:
+            with open(feature_path, encoding="utf-8", errors="replace") as source_file:
                 lines = source_file.readlines()
         except OSError:
             continue
         # Scenario start lines (Scenario: / Scenario Outline:). Line numbers 1-based.
-        starts = [i + 1 for i, ln in enumerate(lines)
-                  if ln.lstrip().startswith(("Scenario:", "Scenario Outline:"))]
+        starts = [index + 1 for index, feature_line in enumerate(lines)
+                  if feature_line.lstrip().startswith(("Scenario:", "Scenario Outline:"))]
         if not starts:
             continue
-        k = max(1, math.ceil(len(starts) * 0.20))
-        chosen = sorted(rnd.sample(starts, min(k, len(starts))))
-        rel = os.path.relpath(ap, _repo_root())
-        for ln in chosen:
-            includes.append(f"{rel}:{ln}")
-        log.append(f"  {rel}: {len(chosen)}/{len(starts)} scenarios")
-    return includes, log
+        sample_size = max(1, math.ceil(len(starts) * RANDOM_SAMPLE_FRACTION))
+        chosen = sorted(rnd.sample(starts, min(sample_size, len(starts))))
+        rel = os.path.relpath(feature_path, _repo_root())
+        includes.extend(f"{rel}:{start_line}" for start_line in chosen)
+        selection_log.append(f"  {rel}: {len(chosen)}/{len(starts)} scenarios")
+    return includes, selection_log
 
 
-def _build_regression_command(pipeline: dict) -> tuple:
+def _build_regression_command(pipeline: JsonObject) -> tuple[list[str], str]:
     """Build a host `bash -lc` behavex invocation for a regression preset.
     Returns (argv, script_preview)."""
-    preset_id = pipeline.get("preset") or DEFAULT_REGRESSION_PRESET
+    preset_id = text_field(pipeline, "preset") or DEFAULT_REGRESSION_PRESET
     preset = REGRESSION_PRESETS.get(preset_id) or REGRESSION_PRESETS[DEFAULT_REGRESSION_PRESET]
     root = _repo_root()
-    env = pipeline.get("env") or preset["env"]
-    parallel = pipeline.get("parallel") or preset["parallel"]
-    retry = pipeline.get("scenario_retry") or SCENARIO_RETRY_DEFAULT
+    env = text_field(pipeline, "env") or preset.env
+    parallel = int_field(pipeline, "parallel") or preset.parallel
+    retry = int_field(pipeline, "scenario_retry") or SCENARIO_RETRY_DEFAULT
 
     # Suite paths (repo-relative) or, for a 20% random run, explicit include lines.
-    suite_rel = [_ifp_rel(p) for p in preset["paths"]]
-    include_paths, sel_log = [], []
+    suite_rel = [_ifp_rel(suite_path) for suite_path in preset.paths]
+    include_paths: list[str] = []
+    sel_log: list[str] = []
     if pipeline.get("random20"):
-        seed = int(pipeline.get("random_seed") or 0) or (abs(hash(pipeline["id"])) % 100000)
+        seed = int_field(pipeline, "random_seed") or (abs(hash(text_field(pipeline, "id"))) % RANDOM_SEED_MODULUS)
         pipeline["random_seed"] = seed
-        include_paths, sel_log = _select_random_20(preset["paths"], seed)
+        include_paths, sel_log = _select_random_20(preset.paths, seed)
 
-    excludes = " ".join(f"--tags=~@{t}" for t in preset["exclude"])
+    excludes = " ".join(f"--tags=~@{tag}" for tag in preset.exclude)
     envrc_rel = _ifp_rel(os.path.join("tests", ".envrc"))
 
-    parts = ["set -o pipefail", f"cd {shlex_quote(root)}"]
+    script_lines = ["set -o pipefail", f"cd {shlex_quote(root)}"]
     if DOKIMOS_VENV:
-        parts.append(f"source {shlex_quote(DOKIMOS_VENV)}")
-    parts.append(f"[ -f {shlex_quote(envrc_rel)} ] && source {shlex_quote(envrc_rel)} || true")
+        script_lines.append(f"source {shlex_quote(DOKIMOS_VENV)}")
+    script_lines.append(f"[ -f {shlex_quote(envrc_rel)} ] && source {shlex_quote(envrc_rel)} || true")
     behavex = [
         f"IFP_SCENARIO_RETRY={retry}",
         "PYTHONPATH=$PWD",
         "behavex",
     ]
-    behavex += [shlex_quote(p) for p in suite_rel]
+    behavex += [shlex_quote(suite_path) for suite_path in suite_rel]
     behavex += [f"-D ENV={shlex_quote(env)}",
                 f"--parallel-processes {int(parallel)}",
                 "--parallel-scheme=feature"]
     if excludes:
         behavex.append(excludes)
     if include_paths:
-        behavex.append("--include-paths " + " ".join(shlex_quote(p) for p in include_paths))
-    extras = (pipeline.get("tests") or "").strip()
+        behavex.append("--include-paths " + " ".join(shlex_quote(include_path) for include_path in include_paths))
+    extras = text_field(pipeline, "tests").strip()
     if extras:
         behavex.append(extras)
-    parts.append(" ".join(behavex))
-    script = "\n".join(parts)
+    script_lines.append(" ".join(behavex))
+    script = "\n".join(script_lines)
 
     # Stash a human-readable selection summary for the run log.
     pipeline["_regression_preview"] = {
-        "preset": preset["label"],
+        "preset": preset.label,
         "env": env,
         "parallel": parallel,
         "random20": bool(pipeline.get("random20")),
-        "selection": sel_log,
+        "selection": list(sel_log),
         "seed": pipeline.get("random_seed"),
         "script": script,
     }
     return ["bash", "-lc", script], script
 
 
-def shlex_quote(s: str) -> str:
-    import shlex
-    return shlex.quote(str(s))
+def shlex_quote(text: str) -> str:
+    return shlex.quote(str(text))
 
 
 # Regex for spotting a Report Portal launch URL in behavex output. The IFP
 # suite logs lines like "Launch URL: https://ads-report-portal.../launches/all/<id>".
-_RP_URL_RE = None
-def _rp_url_re():
-    global _RP_URL_RE
-    if _RP_URL_RE is None:
-        import re as _re
-        _RP_URL_RE = _re.compile(r"(https?://[^\s'\"]*report-portal[^\s'\"]*launches[^\s'\"]+)")
-    return _RP_URL_RE
+_RP_URL_RE = re.compile(r"(https?://[^\s'\"]*report-portal[^\s'\"]*launches[^\s'\"]+)")
 
 
 # The IFP suite never prints a clickable Report Portal URL -- it prints
@@ -752,9 +804,11 @@ RP_ENDPOINT = os.environ.get(
     "DOKIMOS_RP_ENDPOINT", "https://ads-report-portal.staging.hulu.com").rstrip("/")
 RP_PROJECT = os.environ.get("DOKIMOS_RP_PROJECT", "ad-apps-automation")
 
-_RP_LAUNCH_INFO_RE = None
-_RP_LAUNCH_ID_RE = None
-def _extract_rp_url(line: str):
+_RP_LAUNCH_INFO_RE = re.compile(r"launch_info:.*?['\"]id['\"]\s*:\s*(\d+)")
+_RP_LAUNCH_ID_RE = re.compile(r"ReportPortal Launch ID:\s*(\S+)")
+
+
+def _extract_rp_url(line: str) -> tuple[str, bool] | None:
     """Find a Report Portal launch URL in (or derivable from) `line`.
 
     Returns ``(url, is_numeric)`` or ``None``. ``is_numeric`` is True when the
@@ -764,66 +818,53 @@ def _extract_rp_url(line: str):
     so the caller uses this flag to upgrade a provisional UUID link to the numeric one.
 
     Preference: a full printed URL > numeric launch_info id > UUID Launch ID."""
-    m = _rp_url_re().search(line)
-    if m:
-        return (m.group(1), True)
-    global _RP_LAUNCH_INFO_RE, _RP_LAUNCH_ID_RE
-    if _RP_LAUNCH_INFO_RE is None:
-        import re as _re
-        _RP_LAUNCH_INFO_RE = _re.compile(r"launch_info:.*?['\"]id['\"]\s*:\s*(\d+)")
-        _RP_LAUNCH_ID_RE = _re.compile(r"ReportPortal Launch ID:\s*(\S+)")
-    m = _RP_LAUNCH_INFO_RE.search(line)
-    if m:
-        return (f"{RP_ENDPOINT}/ui/#{RP_PROJECT}/launches/all/{m.group(1)}", True)
-    m = _RP_LAUNCH_ID_RE.search(line)
-    if m and m.group(1).lower() != "none":
-        tok = m.group(1)
-        return (f"{RP_ENDPOINT}/ui/#{RP_PROJECT}/launches/all/{tok}", tok.isdigit())
+    printed_url = _RP_URL_RE.search(line)
+    if printed_url:
+        return (printed_url.group(1), True)
+    numeric_id = _RP_LAUNCH_INFO_RE.search(line)
+    if numeric_id:
+        return (f"{RP_ENDPOINT}/ui/#{RP_PROJECT}/launches/all/{numeric_id.group(1)}", True)
+    uuid_id = _RP_LAUNCH_ID_RE.search(line)
+    if uuid_id and uuid_id.group(1).lower() != "none":
+        launch_token = uuid_id.group(1)
+        return (f"{RP_ENDPOINT}/ui/#{RP_PROJECT}/launches/all/{launch_token}", launch_token.isdigit())
     return None
 
 
 # behavex/behave logs one line per scenario start: "... Running Scenario <name>".
 # We count distinct names to drive the live progress + ETA on the logs panel.
-_SCENARIO_MARKER_RE = None
-def _scenario_marker_re():
-    global _SCENARIO_MARKER_RE
-    if _SCENARIO_MARKER_RE is None:
-        import re as _re
-        _SCENARIO_MARKER_RE = _re.compile(r"Running Scenario\s+(.+?)\s*$")
-    return _SCENARIO_MARKER_RE
+_SCENARIO_MARKER_RE = re.compile(r"Running Scenario\s+(.+?)\s*$")
 
 
-def _append_pipeline_log(pipeline_id: str, *lines: str, **mut) -> None:
+def _append_pipeline_log(pipeline_id: str, *lines: str, **mut: JsonValue) -> None:
     """Atomically append log lines (and optionally mutate top-level fields)
     on a single pipeline record. Held under the persistence lock so the
     runner thread and the scheduler can't trample each other."""
     with _pipelines_lock():
         pipelines = _load_pipelines()
-        for p in pipelines:
-            if p.get("id") == pipeline_id:
-                logs = p.setdefault("logs", [])
+        for pipeline in pipelines:
+            if pipeline.get("id") == pipeline_id:
+                logs = list_field(pipeline, "logs")
                 logs.extend(lines)
                 if len(logs) > MAX_LOG_LINES:
-                    head, tail = logs[:50], logs[-(MAX_LOG_LINES - 51):]
+                    head, tail = logs[:LOG_HEAD_LINES], logs[-(MAX_LOG_LINES - LOG_HEAD_LINES - 1):]
                     dropped = len(logs) - len(head) - len(tail)
-                    p["logs"] = head + [f"[... {dropped} earlier log lines truncated ...]"] + tail
-                for k, v in mut.items():
-                    p[k] = v
+                    pipeline["logs"] = [*head, f"[... {dropped} earlier log lines truncated ...]", *tail]
+                pipeline.update(mut)
                 break
         _save_pipelines(pipelines)
 
 
 def _docker_image_exists(image: str) -> bool:
     """True if `image` is already present in the local Docker image store."""
-    import subprocess
     try:
-        r = subprocess.run(
+        inspect = subprocess.run(
             _docker_run_argv("image", "inspect", image),
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
         )
-        return r.returncode == 0
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         return False
+    return inspect.returncode == 0
 
 
 def _ensure_base_submodule(pipeline_id: str, context: str) -> bool:
@@ -833,20 +874,19 @@ def _ensure_base_submodule(pipeline_id: str, context: str) -> bool:
     token via the credential helper). Returns True if Base is present/ready
     (or not registered as a submodule at all), False if an init was needed but
     failed."""
-    import subprocess
     try:
-        st = subprocess.run(
+        status = subprocess.run(
             ["git", "-C", context, "submodule", "status", "Base"],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
         )
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         _append_pipeline_log(
             pipeline_id, f"[{_now_iso()}] WARN: Base submodule check failed: {exc}; continuing")
         return True
-    line = (st.stdout or "").strip()
+    status_line = (status.stdout or "").strip()
     # `git submodule status` prefixes uninitialised entries with '-'. A checked-out
     # one has ' ' or '+'. Empty output = no Base submodule registered -> nothing to do.
-    if not line or not line.startswith("-"):
+    if not status_line or not status_line.startswith("-"):
         return True
 
     _append_pipeline_log(
@@ -857,20 +897,20 @@ def _ensure_base_submodule(pipeline_id: str, context: str) -> bool:
             ["git", "-C", context, "submodule", "update", "--init", "Base"],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env,
         )
-        for raw in proc.stdout:
-            ln = raw.rstrip("\r\n")
-            if ln:
-                _append_pipeline_log(pipeline_id, ln)
-        rc = proc.wait()
-    except Exception as exc:
+        for output_line in proc.stdout or ():
+            stripped = output_line.rstrip("\r\n")
+            if stripped:
+                _append_pipeline_log(pipeline_id, stripped)
+        exit_code = proc.wait()
+    except (OSError, subprocess.SubprocessError) as exc:
         _append_pipeline_log(
             pipeline_id,
             f"[{_now_iso()}] ERROR: Base submodule init failed: {type(exc).__name__}: {exc}")
         return False
-    if rc != 0:
+    if exit_code != 0:
         _append_pipeline_log(
             pipeline_id,
-            f"[{_now_iso()}] ERROR: Base submodule init failed (exit {rc}). Needs VPN + a "
+            f"[{_now_iso()}] ERROR: Base submodule init failed (exit {exit_code}). Needs VPN + a "
             f"cached github.twdcgrid.net token (git credential.helper).",
         )
         return False
@@ -878,7 +918,7 @@ def _ensure_base_submodule(pipeline_id: str, context: str) -> bool:
     return True
 
 
-def _ensure_docker_image(pipeline_id: str, assets: dict) -> bool:
+def _ensure_docker_image(pipeline_id: str, assets: dict[str, str | None]) -> bool:
     """Guarantee DOCKER_IMAGE is available before running.
 
     If the image is **already built locally, reuse it as-is** (no rebuild).
@@ -886,7 +926,6 @@ def _ensure_docker_image(pipeline_id: str, assets: dict) -> bool:
     as context (BuildKit), streaming the build output into the pipeline log.
     Returns True if the image is ready to run, False if the build failed (in
     which case the pipeline has already been marked `failed`)."""
-    import subprocess
     if _docker_image_exists(DOCKER_IMAGE):
         _append_pipeline_log(
             pipeline_id,
@@ -928,7 +967,7 @@ def _ensure_docker_image(pipeline_id: str, assets: dict) -> bool:
             build_argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, bufsize=1, env=build_env,
         )
-    except Exception as exc:
+    except OSError as exc:
         _append_pipeline_log(
             pipeline_id,
             f"[{_now_iso()}] ERROR: failed to start docker build: "
@@ -936,18 +975,16 @@ def _ensure_docker_image(pipeline_id: str, assets: dict) -> bool:
             status="failed", finished_at=_now_iso(),
         )
         return False
-    try:
-        for raw in proc.stdout:
-            line = raw.rstrip("\r\n")
-            if line:
-                _append_pipeline_log(pipeline_id, line)
-    except Exception:
-        pass
-    rc = proc.wait()
-    if rc != 0:
+    with contextlib.suppress(OSError, ValueError):
+        for output_line in proc.stdout or ():
+            stripped = output_line.rstrip("\r\n")
+            if stripped:
+                _append_pipeline_log(pipeline_id, stripped)
+    exit_code = proc.wait()
+    if exit_code != 0:
         _append_pipeline_log(
             pipeline_id,
-            f"[{_now_iso()}] docker build failed (exit {rc}) -- see log above. "
+            f"[{_now_iso()}] docker build failed (exit {exit_code}) -- see log above. "
             f"Common causes: VPN down (artifactory unreachable) or Base submodule "
             f"not checked out.",
             status="failed", finished_at=_now_iso(),
@@ -968,141 +1005,179 @@ PERF_FEATURES_SUBDIR = os.path.join("tests", "api_tests")
 PERF_RUN_TAG = "@perf"
 
 
-def _scan_feature_file(path: str):
-    """Static parse of one .feature file -> a list of scenario dicts
-    ``{name, tags(set, feature tags inherited), count}``. A Scenario Outline
-    contributes one per Examples data row (header excluded); a plain Scenario
-    counts as one. Best-effort, not a full behave parser."""
+@dataclass
+class _ScenarioBlock:
+    tags: set[str]
+    outline: bool
+    title: str
+    rows: int = 0
+
+
+@dataclass(frozen=True)
+class FeatureScenario:
+    title: str
+    tags: set[str]
+    count: int
+
+
+@dataclass(frozen=True)
+class PerfDiscovery:
+    directory: str
+    tag: str
+    files: int
+    total: int
+    perf: int
+    running: int
+    has_filter: bool
+    per_file: list[tuple[str, int, int]]
+
+
+def _scan_feature_file(path: str) -> list[FeatureScenario]:
+    """Static parse of one .feature file -> a list of scenarios with
+    ``title``, ``tags`` (feature tags inherited) and ``count``. A Scenario
+    Outline contributes one per Examples data row (header excluded); a plain
+    Scenario counts as one. Best-effort, not a full behave parser."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            lines = fh.read().splitlines()
+        with open(path, encoding="utf-8", errors="replace") as feature_file:
+            lines = feature_file.read().splitlines()
     except OSError:
         return []
 
-    feature_tags = set()
-    pending_tags = set()
-    blocks = []          # {tags, outline, rows, name}
-    cur = None
+    feature_tags: set[str] = set()
+    pending_tags: set[str] = set()
+    blocks: list[_ScenarioBlock] = []
+    current: _ScenarioBlock | None = None
     in_examples = False
     ex_header_seen = False
 
-    def _close() -> None:
-        if cur is not None:
-            blocks.append(cur)
-
     for raw in lines:
-        s = raw.strip()
-        if not s or s.startswith("#"):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
             continue
-        if s.startswith("@"):
-            pending_tags.update(t for t in s.split() if t.startswith("@"))
+        if stripped.startswith("@"):
+            pending_tags.update(word for word in stripped.split() if word.startswith("@"))
             continue
-        if s.startswith("Feature:"):
+        if stripped.startswith("Feature:"):
             feature_tags = set(pending_tags)
             pending_tags = set()
             in_examples = False
             continue
-        if s.startswith("Scenario Outline:") or s.startswith("Scenario:"):
-            _close()
-            label = "Scenario Outline:" if s.startswith("Scenario Outline:") else "Scenario:"
-            cur = {"tags": set(pending_tags), "outline": label.startswith("Scenario Outline"),
-                   "rows": 0, "name": s[len(label):].strip()}
+        if stripped.startswith(("Scenario Outline:", "Scenario:")):
+            if current is not None:
+                blocks.append(current)
+            label = "Scenario Outline:" if stripped.startswith("Scenario Outline:") else "Scenario:"
+            current = _ScenarioBlock(tags=set(pending_tags), outline=label.startswith("Scenario Outline"),
+                                     title=stripped[len(label):].strip())
             pending_tags = set()
             in_examples = False
             ex_header_seen = False
             continue
-        if s.startswith("Background:"):
+        if stripped.startswith("Background:"):
             pending_tags = set()
             in_examples = False
             continue
-        if s.startswith("Examples:"):
+        if stripped.startswith("Examples:"):
             in_examples = True
             ex_header_seen = False
             continue
-        if in_examples and s.startswith("|"):
+        if in_examples and stripped.startswith("|"):
             if not ex_header_seen:
                 ex_header_seen = True          # first row is the column header
-            elif cur is not None:
-                cur["rows"] += 1
+            elif current is not None:
+                current.rows += 1
             continue
         if in_examples:
             in_examples = False                # any non-table line ends the block
-    _close()
+    if current is not None:
+        blocks.append(current)
 
-    out = []
-    for b in blocks:
-        n = b["rows"] if (b["outline"] and b["rows"] > 0) else 1
-        out.append({"name": b["name"], "tags": feature_tags | b["tags"], "count": n})
-    return out
+    return [
+        FeatureScenario(
+            title=block.title,
+            tags=feature_tags | block.tags,
+            count=block.rows if (block.outline and block.rows > 0) else 1,
+        )
+        for block in blocks
+    ]
 
 
-def _parse_tests_filter(s):
+def _parse_tests_filter(filter_text: str | None) -> tuple[list[str], list[str]]:
     """Pull behave ``--name`` regexes and ``--tags`` expressions out of the
     free-form Tests-filter string (the SPA's `tests`/BEHAVEX_EXTRA field).
     Returns (name_patterns, tag_values). Unknown tokens are ignored."""
-    import shlex
     try:
-        toks = shlex.split(s or "")
+        toks = shlex.split(filter_text or "")
     except ValueError:
-        toks = (s or "").split()
-    names, tags, i = [], [], 0
-    while i < len(toks):
-        t = toks[i]
-        if t in ("--name", "-n") and i + 1 < len(toks):
-            names.append(toks[i + 1]); i += 2; continue
-        if t.startswith("--name="):
-            names.append(t[len("--name="):]); i += 1; continue
-        if t in ("--tags", "-t") and i + 1 < len(toks):
-            tags.append(toks[i + 1]); i += 2; continue
-        if t.startswith("--tags="):
-            tags.append(t[len("--tags="):]); i += 1; continue
-        i += 1
+        toks = (filter_text or "").split()
+    names: list[str] = []
+    tags: list[str] = []
+    index = 0
+    while index < len(toks):
+        token = toks[index]
+        if token in ("--name", "-n") and index + 1 < len(toks):
+            names.append(toks[index + 1])
+            index += 2
+            continue
+        if token.startswith("--name="):
+            names.append(token[len("--name="):])
+            index += 1
+            continue
+        if token in ("--tags", "-t") and index + 1 < len(toks):
+            tags.append(toks[index + 1])
+            index += 2
+            continue
+        if token.startswith("--tags="):
+            tags.append(token[len("--tags="):])
+            index += 1
+            continue
+        index += 1
     return names, tags
 
 
-def _name_match(name, patterns):
-    """True if `name` matches any --name pattern (behave uses regex search)."""
+def _name_match(scenario_title: str, patterns: list[str]) -> bool:
+    """True if `scenario_title` matches any --name pattern (behave uses regex search)."""
     if not patterns:
         return True
-    import re as _re
-    for p in patterns:
-        try:
-            if _re.search(p, name):
-                return True
-        except _re.error:
-            if p in name:        # fall back to substring on a bad regex
-                return True
-    return False
+    return any(_pattern_hit(pattern, scenario_title) for pattern in patterns)
 
 
-def _tag_match(tags, tag_values):
+def _pattern_hit(pattern: str, scenario_title: str) -> bool:
+    try:
+        return bool(re.search(pattern, scenario_title))
+    except re.error:
+        return pattern in scenario_title        # fall back to substring on a bad regex
+
+
+def _normalize_tag(tag: str) -> str:
+    return tag if tag.startswith("@") else "@" + tag
+
+
+def _tag_match(tags: set[str], tag_values: list[str]) -> bool:
     """True if the scenario's tag set satisfies every --tags value (ANDed
     across values; comma within one value is OR; ~/not negates a tag)."""
     if not tag_values:
         return True
-    def _norm(t):
-        return t if t.startswith("@") else "@" + t
-    for val in tag_values:
-        ok = False
-        for part in val.split(","):
-            part = part.strip()
-            if not part:
+    for tag_value in tag_values:
+        satisfied = False
+        for raw_part in tag_value.split(","):
+            tag_part = raw_part.strip()
+            if not tag_part:
                 continue
-            neg = False
-            if part.startswith("~"):
-                neg, part = True, part[1:]
-            elif part.lower().startswith("not "):
-                neg, part = True, part[4:].strip()
-            present = _norm(part) in tags
-            if present != neg:
-                ok = True
+            negated = False
+            if tag_part.startswith("~"):
+                negated, tag_part = True, tag_part[1:]
+            elif tag_part.lower().startswith("not "):
+                negated, tag_part = True, tag_part[4:].strip()
+            present = _normalize_tag(tag_part) in tags
+            if present != negated:
+                satisfied = True
                 break
-        if not ok:
+        if not satisfied:
             return False
     return True
 
 
-def _discover_perf_scenarios(tests_filter=None):
+def _discover_perf_scenarios(tests_filter: str | None = None) -> PerfDiscovery | None:
     """Pre-run, host-side discovery of what the perf container will execute.
 
     Scans tests/api_tests and, for each scenario, counts it as @perf if tagged,
@@ -1114,40 +1189,41 @@ def _discover_perf_scenarios(tests_filter=None):
         return None
     names, tags = _parse_tests_filter(tests_filter)
     has_filter = bool(names or tags)
-    per_file, total, perf, running = [], 0, 0, 0
+    per_file: list[tuple[str, int, int]] = []
+    total = perf = running = 0
     for root, dirs, fnames in os.walk(api_dir):
         dirs.sort()
-        for fn in sorted(fnames):
-            if not fn.endswith(".feature"):
+        for feature_name in sorted(fnames):
+            if not feature_name.endswith(".feature"):
                 continue
-            p = os.path.join(root, fn)
-            f_perf = f_run = 0
-            for sc in _scan_feature_file(p):
-                total += sc["count"]
-                if PERF_RUN_TAG in sc["tags"]:
-                    f_perf += sc["count"]
-                    if _name_match(sc["name"], names) and _tag_match(sc["tags"], tags):
-                        f_run += sc["count"]
-            perf += f_perf
-            running += f_run
-            per_file.append((os.path.relpath(p, TESTS_DIR), f_perf, f_run))
-    return {
-        "dir": os.path.relpath(api_dir, TESTS_DIR),
-        "tag": PERF_RUN_TAG,
-        "files": len(per_file),
-        "total": total,
-        "perf": perf,
-        "running": running,
-        "has_filter": has_filter,
-        "per_file": per_file,
-    }
+            feature_path = os.path.join(root, feature_name)
+            file_perf = file_running = 0
+            for scenario in _scan_feature_file(feature_path):
+                total += scenario.count
+                if PERF_RUN_TAG in scenario.tags:
+                    file_perf += scenario.count
+                    if _name_match(scenario.title, names) and _tag_match(scenario.tags, tags):
+                        file_running += scenario.count
+            perf += file_perf
+            running += file_running
+            per_file.append((os.path.relpath(feature_path, TESTS_DIR), file_perf, file_running))
+    return PerfDiscovery(
+        directory=os.path.relpath(api_dir, TESTS_DIR),
+        tag=PERF_RUN_TAG,
+        files=len(per_file),
+        total=total,
+        perf=perf,
+        running=running,
+        has_filter=has_filter,
+        per_file=per_file,
+    )
 
 
 def _log_scenario_discovery(pipeline_id: str) -> None:
     """Emit the discovered-vs-running scenario summary at the start of a run."""
     with _pipelines_lock():
         rec = next((p for p in _load_pipelines() if p.get("id") == pipeline_id), None)
-    tests_filter = (rec or {}).get("tests") or None
+    tests_filter = text_field(rec or {}, "tests") or None
     disco = _discover_perf_scenarios(tests_filter)
     if disco is None:
         _append_pipeline_log(
@@ -1158,13 +1234,13 @@ def _log_scenario_discovery(pipeline_id: str) -> None:
         )
         return
     filt = (f" matching the Tests filter [{tests_filter}]"
-            if disco["has_filter"] else "")
-    running_files = [f"{rel} ({run})" for rel, _perf, run in disco["per_file"] if run]
-    lines = [
-        f"[{_now_iso()}] test discovery: scanned {disco['files']} feature file(s) "
-        f"under {disco['dir']} -- found {disco['total']} scenario(s); "
-        f"{disco['perf']} tagged {disco['tag']} -> RUNNING {disco['running']}{filt}.",
-    ]
+            if disco.has_filter else "")
+    running_files = [f"{rel} ({run})" for rel, _perf, run in disco.per_file if run]
+    lines = [(
+        f"[{_now_iso()}] test discovery: scanned {disco.files} feature file(s) "
+        f"under {disco.directory} -- found {disco.total} scenario(s); "
+        f"{disco.perf} tagged {disco.tag} -> RUNNING {disco.running}{filt}."
+    )]
     if running_files:
         lines.append(
             f"[{_now_iso()}]   running scenarios in: {', '.join(running_files)}")
@@ -1175,6 +1251,203 @@ def _log_scenario_discovery(pipeline_id: str) -> None:
     _append_pipeline_log(pipeline_id, *lines)
 
 
+RUNNER_ERRORS = (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError)
+GENERATION_ERRORS = (*RUNNER_ERRORS, LookupError, ArithmeticError, AttributeError)
+DBX_ERRORS = (*GENERATION_ERRORS, ImportError)
+LOG_FLUSH_LINES = 40
+LOG_FLUSH_INTERVAL_SEC = 2.0
+DOCKER_KILL_TIMEOUT_SEC = 30
+PROCESS_WAIT_TIMEOUT_SEC = 30
+PERCENT = 100
+SECONDS_PER_MINUTE = 60
+
+
+class _RunLogBuffer:
+    """Batches streamed output lines; one pipelines.json write per flush."""
+
+    def __init__(self, pipeline_id: str) -> None:
+        self.pipeline_id = pipeline_id
+        self.lines: list[str] = []
+        self.pending: dict[str, JsonValue] = {}
+        self.last_flush = time.monotonic()
+
+    def flush(self, *, force: bool = False) -> None:
+        if not self.lines and not self.pending:
+            return
+        overdue = (time.monotonic() - self.last_flush) >= LOG_FLUSH_INTERVAL_SEC
+        if force or len(self.lines) >= LOG_FLUSH_LINES or overdue:
+            _append_pipeline_log(self.pipeline_id, *self.lines, **self.pending)
+            self.lines.clear()
+            self.pending.clear()
+            self.last_flush = time.monotonic()
+
+
+class _ScenarioProgress:
+    """Counts distinct "Running Scenario <name>" lines and derives a rate-based ETA."""
+
+    def __init__(self, total: int, buffer: _RunLogBuffer) -> None:
+        self.total = total
+        self.buffer = buffer
+        self.seen: set[str] = set()
+        self.first_seen: float | None = None
+
+    def update(self, line: str) -> None:
+        marker = _SCENARIO_MARKER_RE.search(line)
+        if not marker:
+            return
+        scenario_title = marker.group(1).strip()
+        if scenario_title in self.seen:
+            return
+        self.seen.add(scenario_title)
+        if self.first_seen is None:
+            self.first_seen = time.monotonic()
+        done = len(self.seen)
+        elapsed = time.monotonic() - self.first_seen
+        eta_sec: int | None = None
+        rate_per_min: float | None = None
+        percent: int | None = None
+        if done > 0 and elapsed > 0:
+            rate = done / elapsed
+            rate_per_min = round(rate * SECONDS_PER_MINUTE, 1)
+            if self.total:
+                percent = round(done / self.total * PERCENT)
+                eta_sec = int(max(0, self.total - done) / rate) if rate > 0 else None
+        self.buffer.pending["progress"] = {
+            "done": done, "total": self.total or None, "pct": percent,
+            "eta_sec": eta_sec, "rate_per_min": rate_per_min,
+            "updated_at": _now_iso(),
+        }
+
+
+def _fail_pipeline(pipeline_id: str, message: str) -> None:
+    _append_pipeline_log(pipeline_id, f"[{_now_iso()}] {message}", status="failed", finished_at=_now_iso())
+
+
+def _kill_container(container_name: str, proc: subprocess.Popen[str]) -> None:
+    with contextlib.suppress(*RUNNER_ERRORS):
+        subprocess.run(_docker_run_argv("kill", container_name), check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=DOCKER_KILL_TIMEOUT_SEC)
+    with contextlib.suppress(*RUNNER_ERRORS):
+        proc.kill()
+    with contextlib.suppress(*RUNNER_ERRORS):
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+
+def _announce_regression_start(pipeline_id: str, rec: JsonObject) -> list[str]:
+    argv, _script = _build_regression_command(rec)
+    preview = object_field(rec, "_regression_preview")
+    log_lines = [
+        f"[{_now_iso()}] regression preset: {preview.get('preset', '?')} "
+        f"(env={preview.get('env')}, parallel={preview.get('parallel')}"
+        + (", 20% random" if preview.get("random20") else "") + ")",
+    ]
+    if not os.path.isdir(TESTS_DIR):
+        log_lines.append(
+            f"[{_now_iso()}] WARNING: IFP tests dir not found on host "
+            f"({TESTS_DIR}); set DOKIMOS_TESTS_DIR. The run will likely fail.")
+    if preview.get("random20"):
+        log_lines.append(f"[{_now_iso()}] random seed: {preview.get('seed')}")
+        selection = preview.get("selection")
+        log_lines.extend(f"[{_now_iso()}] selected {selected}" for selected in (selection if isinstance(selection, list) else []))
+    log_lines.append(f"[{_now_iso()}] running: {' '.join(argv)}")
+    _append_pipeline_log(
+        pipeline_id, *log_lines,
+        status="running",
+        started_at=text_field(rec, "started_at") or _now_iso(),
+    )
+    return argv
+
+
+def _prepare_docker_run(pipeline_id: str, rec: JsonObject) -> tuple[list[str], dict[str, str | None]] | None:
+    """Pre-flight for the docker surface; None means the pipeline was already marked failed."""
+    _log_scenario_discovery(pipeline_id)
+    assets = _discover_docker_assets()
+    if not assets["dockerfile"]:
+        _append_pipeline_log(
+            pipeline_id,
+            f"[{_now_iso()}] ERROR: no Dockerfile found under {TESTS_DIR}",
+            f"[{_now_iso()}] expected one of: {TESTS_DIR}/perf/Dockerfile",
+            status="failed", finished_at=_now_iso(),
+        )
+        return None
+    if shutil.which("docker") is None:
+        _append_pipeline_log(
+            pipeline_id,
+            f"[{_now_iso()}] ERROR: `docker` not found on PATH.",
+            f"[{_now_iso()}] install Docker Desktop (or colima) and retry.",
+            status="failed", finished_at=_now_iso(),
+        )
+        return None
+    if not _ensure_docker_image(pipeline_id, assets):
+        return None
+    argv, envrc = _build_docker_command(rec, assets)
+    _append_pipeline_log(
+        pipeline_id,
+        f"[{_now_iso()}] discovered Dockerfile: {assets['dockerfile']}",
+        f"[{_now_iso()}] readme: {assets['readme'] or '(none)'}",
+        f"[{_now_iso()}] build context: {assets['rel_root'] or '(unknown)'}",
+        f"[{_now_iso()}] mounted secrets: {envrc or '(none, expect missing-env failures)'}",
+        f"[{_now_iso()}] running: {' '.join(argv)}",
+        status="running",
+        started_at=text_field(rec, "started_at") or _now_iso(),
+    )
+    return argv, assets
+
+
+def _stream_run_output(pipeline_id: str, proc: subprocess.Popen[str], assets: dict[str, str | None],
+                       progress: _ScenarioProgress, buffer: _RunLogBuffer) -> bool:
+    """Read the process output into the pipeline log. False if the loop crashed."""
+    image_missing_hint_emitted = False
+    rp_url_found: str | None = None
+    rp_url_locked = False
+    try:
+        for raw_line in proc.stdout or ():
+            line = raw_line.rstrip("\r\n")
+            if not line:
+                continue
+            progress.update(line)
+            if (not image_missing_hint_emitted and (
+                "Unable to find image" in line or "pull access denied" in line
+            )):
+                image_missing_hint_emitted = True
+                buffer.lines.extend([
+                    line,
+                    f"[{_now_iso()}] HINT: build the image first --",
+                    f"[{_now_iso()}]   cd {assets['rel_root']}",
+                    f"[{_now_iso()}]   DOCKER_BUILDKIT=1 docker build -f {assets['dockerfile']} -t {DOCKER_IMAGE} .",
+                ])
+                buffer.flush(force=True)
+                continue
+            if not rp_url_locked:
+                launch_link = _extract_rp_url(line)
+                if launch_link:
+                    candidate, is_numeric = launch_link
+                    if is_numeric or rp_url_found is None:
+                        rp_url_found = candidate
+                        buffer.pending["rp_url"] = candidate
+                        buffer.lines.append(line)
+                        buffer.lines.append(f"[{_now_iso()}] Report Portal launch: {candidate}")
+                        buffer.flush(force=True)
+                    if is_numeric:
+                        rp_url_locked = True
+                    continue
+            buffer.lines.append(line)
+            buffer.flush()
+        buffer.flush(force=True)
+    except RUNNER_ERRORS as exc:
+        buffer.flush(force=True)
+        _append_pipeline_log(
+            pipeline_id,
+            f"[{_now_iso()}] ERROR: runner streaming loop crashed: "
+            f"{type(exc).__name__}: {exc}",
+            f"[{_now_iso()}] traceback: {traceback.format_exc()}",
+        )
+        return False
+    return True
+
+
 def _run_pipeline(pipeline_id: str) -> None:
     """Execute a pipeline's docker container. Runs in a worker thread.
 
@@ -1183,285 +1456,22 @@ def _run_pipeline(pipeline_id: str) -> None:
     binary, missing image, unexpected exception in the stdout-read loop --
     sets a final status (`finished` or `failed`) before returning. The
     outermost try/except ensures even a bug here can't strand a record."""
-    import shutil
-    import subprocess
-    import threading
-    import traceback
-
-    final_status = None  # set by inner paths; the outer finally enforces it.
-    proc = None
     try:
         with _pipelines_lock():
-            pipelines = _load_pipelines()
-            rec = next((p for p in pipelines if p.get("id") == pipeline_id), None)
+            rec = next((p for p in _load_pipelines() if p.get("id") == pipeline_id), None)
         if rec is None:
             return
-
         if REGRESSION_LIKE:
-            # Host behavex run against a preconfigured suite (no Docker image).
-            # Both the regression and data-validation surfaces take this path.
-            argv, _script = _build_regression_command(rec)
-            prev = rec.get("_regression_preview") or {}
-            log_lines = [
-                f"[{_now_iso()}] regression preset: {prev.get('preset', '?')} "
-                f"(env={prev.get('env')}, parallel={prev.get('parallel')}"
-                + (", 20% random" if prev.get("random20") else "") + ")",
-            ]
-            if not os.path.isdir(TESTS_DIR):
-                log_lines.append(
-                    f"[{_now_iso()}] WARNING: IFP tests dir not found on host "
-                    f"({TESTS_DIR}); set DOKIMOS_TESTS_DIR. The run will likely fail.")
-            if prev.get("random20"):
-                log_lines.append(f"[{_now_iso()}] random seed: {prev.get('seed')}")
-                for s in (prev.get("selection") or []):
-                    log_lines.append(f"[{_now_iso()}] selected {s}")
-            log_lines.append(f"[{_now_iso()}] running: {' '.join(argv)}")
-            _append_pipeline_log(
-                pipeline_id, *log_lines,
-                status="running",
-                started_at=rec.get("started_at") or _now_iso(),
-            )
+            argv = _announce_regression_start(pipeline_id, rec)
+            assets: dict[str, str | None] = {}
         else:
-            # Surface, at the top of the run log, how many scenarios were discovered
-            # and how many will actually execute (@perf) -- before the container starts.
-            _log_scenario_discovery(pipeline_id)
-
-            assets = _discover_docker_assets()
-            if not assets["dockerfile"]:
-                _append_pipeline_log(
-                    pipeline_id,
-                    f"[{_now_iso()}] ERROR: no Dockerfile found under {TESTS_DIR}",
-                    f"[{_now_iso()}] expected one of: {TESTS_DIR}/perf/Dockerfile",
-                    status="failed", finished_at=_now_iso(),
-                )
-                final_status = "failed"
+            prepared = _prepare_docker_run(pipeline_id, rec)
+            if prepared is None:
                 return
-
-            if shutil.which("docker") is None:
-                _append_pipeline_log(
-                    pipeline_id,
-                    f"[{_now_iso()}] ERROR: `docker` not found on PATH.",
-                    f"[{_now_iso()}] install Docker Desktop (or colima) and retry.",
-                    status="failed", finished_at=_now_iso(),
-                )
-                final_status = "failed"
-                return
-
-            # Reuse the image if it's already built; otherwise build it once now.
-            if not _ensure_docker_image(pipeline_id, assets):
-                final_status = "failed"
-                return
-
-            argv, envrc = _build_docker_command(rec, assets)
-            _append_pipeline_log(
-                pipeline_id,
-                f"[{_now_iso()}] discovered Dockerfile: {assets['dockerfile']}",
-                f"[{_now_iso()}] readme: {assets['readme'] or '(none)'}",
-                f"[{_now_iso()}] build context: {assets['rel_root'] or '(unknown)'}",
-                f"[{_now_iso()}] mounted secrets: {envrc or '(none, expect missing-env failures)'}",
-                f"[{_now_iso()}] running: {' '.join(argv)}",
-                status="running",
-                started_at=rec.get("started_at") or _now_iso(),
-            )
-
-        try:
-            proc = subprocess.Popen(
-                argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1, close_fds=True,
-            )
-        except FileNotFoundError:
-            _append_pipeline_log(
-                pipeline_id,
-                f"[{_now_iso()}] ERROR: docker invocation failed (binary missing?)",
-                status="failed", finished_at=_now_iso(),
-            )
-            final_status = "failed"
-            return
-        except Exception as exc:
-            _append_pipeline_log(
-                pipeline_id,
-                f"[{_now_iso()}] ERROR: failed to start docker: {type(exc).__name__}: {exc}",
-                status="failed", finished_at=_now_iso(),
-            )
-            final_status = "failed"
-            return
-
-        # Runtime watchdog: a hung container (or a leaked stdout fd that never
-        # EOFs) would block this thread -- and thus the single-slot queue --
-        # forever. After MAX_RUNTIME_SEC, kill the container + docker client and
-        # close our read end so the loop below unblocks.
-        container_name = f"dokimos-{pipeline_id}"
-        timed_out = {"flag": False}
-        def _on_timeout() -> None:
-            timed_out["flag"] = True
-            try:
-                subprocess.run(_docker_run_argv("kill", container_name),
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-            except Exception:
-                pass
-            try: proc.kill()
-            except Exception: pass
-            try: proc.stdout.close()   # unblocks a wedged readline in this thread
-            except Exception: pass
-        run_timeout_sec = int(rec.get("max_runtime_sec") or MAX_RUNTIME_SEC)
-        watchdog = threading.Timer(run_timeout_sec, _on_timeout)
-        watchdog.daemon = True
-        watchdog.start()
-
-        # Stream output, BATCHED. Writing pipelines.json per line is O(file size)
-        # each and degrades to O(n^2) on chatty containers -- the real cause of the
-        # runner grinding in json.dump and appearing wedged. Flush the buffer every
-        # ~40 lines or ~2s instead of once per line.
-        import time as _time
-        log_buf, pending_mut, last_flush = [], {}, [_time.monotonic()]
-        def _flush_logs(force=False):
-            if not log_buf and not pending_mut:
-                return
-            if force or len(log_buf) >= 40 or (_time.monotonic() - last_flush[0]) >= 2.0:
-                _append_pipeline_log(pipeline_id, *log_buf, **pending_mut)
-                log_buf.clear(); pending_mut.clear(); last_flush[0] = _time.monotonic()
-
-        # Live scenario progress: count distinct "Running Scenario <name>" lines
-        # and derive a rate-based ETA. `scenario_count` (the @perf total) is the
-        # denominator; if it's unknown we still report a running tally.
-        _scen_re = _scenario_marker_re()
-        _seen_scen = set()
-        _first_scen = [None]
-        _prog_total = rec.get("scenario_count")
-        def _update_progress(line):
-            m = _scen_re.search(line)
-            if not m:
-                return
-            name = m.group(1).strip()
-            if name in _seen_scen:
-                return
-            _seen_scen.add(name)
-            if _first_scen[0] is None:
-                _first_scen[0] = _time.monotonic()
-            done = len(_seen_scen)
-            elapsed = _time.monotonic() - _first_scen[0]
-            eta_sec = rate_pm = pct = None
-            if done > 0 and elapsed > 0:
-                rate = done / elapsed  # scenarios/sec
-                rate_pm = round(rate * 60, 1)
-                if _prog_total:
-                    pct = round(done / _prog_total * 100)
-                    eta_sec = int(max(0, _prog_total - done) / rate) if rate > 0 else None
-            pending_mut["progress"] = {
-                "done": done, "total": _prog_total, "pct": pct,
-                "eta_sec": eta_sec, "rate_per_min": rate_pm,
-                "updated_at": _now_iso(),
-            }
-
-        image_missing_hint_emitted = False
-        rp_url_found = None
-        rp_url_locked = False   # True once we have the authoritative numeric-id URL
-        try:
-            for raw_line in proc.stdout:
-                line = raw_line.rstrip("\r\n")
-                if not line:
-                    continue
-                _update_progress(line)
-                # Surface a useful hint if Docker tells us the image isn't built.
-                if (not image_missing_hint_emitted and (
-                    "Unable to find image" in line or "pull access denied" in line
-                )):
-                    image_missing_hint_emitted = True
-                    log_buf.extend([
-                        line,
-                        f"[{_now_iso()}] HINT: build the image first --",
-                        f"[{_now_iso()}]   cd {assets['rel_root']}",
-                        f"[{_now_iso()}]   DOCKER_BUILDKIT=1 docker build -f {assets['dockerfile']} -t {DOCKER_IMAGE} .",
-                    ])
-                    _flush_logs(force=True)
-                    continue
-                # Capture the Report Portal launch link. The suite prints a launch
-                # id rather than a URL, so _extract_rp_url builds the deep-link. The
-                # UUID line prints before the numeric one, so accept a provisional
-                # UUID link and upgrade to the numeric id when it arrives, then lock.
-                if not rp_url_locked:
-                    rp_res = _extract_rp_url(line)
-                    if rp_res:
-                        cand, is_numeric = rp_res
-                        if is_numeric or rp_url_found is None:
-                            rp_url_found = cand
-                            pending_mut["rp_url"] = cand
-                            log_buf.append(line)
-                            log_buf.append(f"[{_now_iso()}] Report Portal launch: {cand}")
-                            _flush_logs(force=True)
-                        if is_numeric:
-                            rp_url_locked = True
-                        continue
-                log_buf.append(line)
-                _flush_logs()
-            _flush_logs(force=True)
-        except Exception as exc:
-            _flush_logs(force=True)
-            # Unexpected error while streaming output -- log it but make sure
-            # we still drain + wait the process and mark the pipeline failed.
-            _append_pipeline_log(
-                pipeline_id,
-                f"[{_now_iso()}] ERROR: runner streaming loop crashed: "
-                f"{type(exc).__name__}: {exc}",
-                f"[{_now_iso()}] traceback: {traceback.format_exc()}",
-            )
-            final_status = "failed"
-
-        watchdog.cancel()
-
-        # Wait for the process even if streaming was interrupted.
-        try:
-            rc = proc.wait(timeout=30)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            rc = -1
-
-        if timed_out["flag"]:
-            final_status = "failed"
-            _append_pipeline_log(
-                pipeline_id,
-                f"[{_now_iso()}] KILLED: exceeded max runtime ({run_timeout_sec}s); "
-                f"container {container_name} stopped. Marking failed so the queue advances.",
-                status="failed", finished_at=_now_iso(),
-            )
-        elif pipeline_id in _cancel_requested:
-            _cancel_requested.discard(pipeline_id)
-            final_status = "cancelled"
-            _append_pipeline_log(
-                pipeline_id,
-                f"[{_now_iso()}] CANCELLED by operator -- container stopped.",
-                status="cancelled", finished_at=_now_iso(),
-            )
-        else:
-            # No timeout: use the process exit code (unless an earlier path
-            # already decided to fail) to choose between finished and failed.
-            if final_status is None:
-                final_status = "finished" if rc == 0 else "failed"
-            end_mut = {"status": final_status, "finished_at": _now_iso()}
-            # On a clean finish, peg the bar to 100% using the ACTUAL number of
-            # scenarios that ran (distinct "Running Scenario" markers), not the
-            # pre-run @perf estimate -- a Tests filter (e.g. --name) can narrow a
-            # run to a single scenario, and we want 1/1, not 1/179.
-            if final_status == "finished" and _seen_scen:
-                actual = len(_seen_scen)
-                end_mut["progress"] = {
-                    "done": actual, "total": actual, "pct": 100,
-                    "eta_sec": 0, "rate_per_min": None, "updated_at": _now_iso(),
-                }
-            _append_pipeline_log(
-                pipeline_id,
-                f"[{_now_iso()}] docker exited with code {rc} -- status: {final_status}",
-                **end_mut,
-            )
-
-    except Exception as exc:
-        # Catch-all outer guard: anything weird (lock errors, JSON corruption,
-        # whatever) lands the pipeline in `failed` rather than leaving it
-        # stuck in `running` forever.
-        try:
+            argv, assets = prepared
+        _execute_run(pipeline_id, rec, argv, assets)
+    except RUNNER_ERRORS as exc:
+        with contextlib.suppress(*RUNNER_ERRORS):
             _append_pipeline_log(
                 pipeline_id,
                 f"[{_now_iso()}] FATAL: runner thread crashed: "
@@ -1469,32 +1479,91 @@ def _run_pipeline(pipeline_id: str) -> None:
                 f"[{_now_iso()}] traceback: {traceback.format_exc()}",
                 status="failed", finished_at=_now_iso(),
             )
-        except Exception:
-            pass
-        final_status = "failed"
     finally:
-        # Defence in depth: if some path above forgot to set a final status,
-        # do it here. The record cannot stay in `running` after this thread.
-        try:
-            with _pipelines_lock():
-                pipelines = _load_pipelines()
-                for p in pipelines:
-                    if p.get("id") == pipeline_id and p.get("status") == "running":
-                        p["status"] = "failed"
-                        p["finished_at"] = _now_iso()
-                        p.setdefault("logs", []).append(
-                            f"[{p['finished_at']}] WATCHDOG: runner exited "
-                            "without setting a final status; flipping to failed."
-                        )
-                        _save_pipelines(pipelines)
-                        break
-        except Exception:
-            pass
+        with contextlib.suppress(*RUNNER_ERRORS), _pipelines_lock():
+            pipelines = _load_pipelines()
+            for pipeline in pipelines:
+                if pipeline.get("id") == pipeline_id and pipeline.get("status") == "running":
+                    finished_at = _now_iso()
+                    pipeline["status"] = "failed"
+                    pipeline["finished_at"] = finished_at
+                    list_field(pipeline, "logs").append(
+                        f"[{finished_at}] WATCHDOG: runner exited "
+                        "without setting a final status; flipping to failed."
+                    )
+                    _save_pipelines(pipelines)
+                    break
+
+
+def _execute_run(pipeline_id: str, rec: JsonObject, argv: list[str], assets: dict[str, str | None]) -> None:
+    try:
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1, close_fds=True,
+        )
+    except FileNotFoundError:
+        _fail_pipeline(pipeline_id, "ERROR: docker invocation failed (binary missing?)")
+        return
+    except RUNNER_ERRORS as exc:
+        _fail_pipeline(pipeline_id, f"ERROR: failed to start docker: {type(exc).__name__}: {exc}")
+        return
+
+    container_name = f"dokimos-{pipeline_id}"
+    timed_out = threading.Event()
+
+    def _on_timeout() -> None:
+        timed_out.set()
+        _kill_container(container_name, proc)
+
+    run_timeout_sec = int_field(rec, "max_runtime_sec") or MAX_RUNTIME_SEC
+    watchdog = threading.Timer(run_timeout_sec, _on_timeout)
+    watchdog.daemon = True
+    watchdog.start()
+
+    buffer = _RunLogBuffer(pipeline_id)
+    progress = _ScenarioProgress(int_field(rec, "scenario_count"), buffer)
+    streamed_ok = _stream_run_output(pipeline_id, proc, assets, progress, buffer)
+    watchdog.cancel()
+
+    try:
+        exit_code = proc.wait(timeout=PROCESS_WAIT_TIMEOUT_SEC)
+    except RUNNER_ERRORS:
+        with contextlib.suppress(*RUNNER_ERRORS):
+            proc.kill()
+        exit_code = -1
+
+    if timed_out.is_set():
+        _append_pipeline_log(
+            pipeline_id,
+            f"[{_now_iso()}] KILLED: exceeded max runtime ({run_timeout_sec}s); "
+            f"container {container_name} stopped. Marking failed so the queue advances.",
+            status="failed", finished_at=_now_iso(),
+        )
+    elif pipeline_id in _cancel_requested:
+        _cancel_requested.discard(pipeline_id)
+        _append_pipeline_log(
+            pipeline_id,
+            f"[{_now_iso()}] CANCELLED by operator -- container stopped.",
+            status="cancelled", finished_at=_now_iso(),
+        )
+    else:
+        final_status = "finished" if streamed_ok and exit_code == 0 else "failed"
+        end_mut: dict[str, JsonValue] = {"status": final_status, "finished_at": _now_iso()}
+        if final_status == "finished" and progress.seen:
+            actual = len(progress.seen)
+            end_mut["progress"] = {
+                "done": actual, "total": actual, "pct": PERCENT,
+                "eta_sec": 0, "rate_per_min": None, "updated_at": _now_iso(),
+            }
+        _append_pipeline_log(
+            pipeline_id,
+            f"[{_now_iso()}] docker exited with code {exit_code} -- status: {final_status}",
+            **end_mut,
+        )
 
 
 def _start_runner(pipeline_id: str) -> None:
     """Spawn a daemon thread to execute the pipeline."""
-    import threading
     t = threading.Thread(target=_run_pipeline, args=(pipeline_id,),
                          daemon=True, name=f"pipeline-{pipeline_id}")
     t.start()
@@ -1509,21 +1578,50 @@ def _reconcile_orphan_pipelines() -> int:
     Returns the number of records reconciled."""
     with _pipelines_lock():
         pipelines = _load_pipelines()
-        n = 0
-        for p in pipelines:
-            if p.get("status") == "running":
-                p["status"] = "failed"
-                p["finished_at"] = _now_iso()
-                p.setdefault("logs", []).append(
-                    f"[{p['finished_at']}] ORPHANED: SPA restarted while this "
+        reconciled = 0
+        for pipeline in pipelines:
+            if pipeline.get("status") == "running":
+                finished_at = _now_iso()
+                pipeline["status"] = "failed"
+                pipeline["finished_at"] = finished_at
+                list_field(pipeline, "logs").append(
+                    f"[{finished_at}] ORPHANED: SPA restarted while this "
                     "pipeline was running. Runner thread did not survive the "
                     "restart, so its docker container is no longer tracked. "
                     "Marking failed. Re-trigger the run if needed."
                 )
-                n += 1
-        if n:
+                reconciled += 1
+        if reconciled:
             _save_pipelines(pipelines)
-        return n
+        return reconciled
+
+
+def _promote_due_scheduled(pipelines: list[JsonObject], now: datetime) -> bool:
+    changed = False
+    for pipeline in pipelines:
+        if pipeline.get("status") != "scheduled":
+            continue
+        scheduled_for = text_field(pipeline, "scheduled_for")
+        if not scheduled_for:
+            continue
+        try:
+            due_at = datetime.fromisoformat(scheduled_for.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if due_at <= now:
+            queued_at = _now_iso()
+            pipeline["status"] = "queued"
+            pipeline["priority"] = True
+            pipeline["queued_at"] = queued_at
+            list_field(pipeline, "logs").append(
+                f"[{queued_at}] scheduled time reached -> queued (front of line)")
+            changed = True
+    return changed
+
+
+def _queue_order(pipeline: JsonObject) -> tuple[bool, str]:
+    return (not pipeline.get("priority", False),
+            text_field(pipeline, "queued_at") or text_field(pipeline, "created_at"))
 
 
 def _dispatch_tick() -> None:
@@ -1537,47 +1635,22 @@ def _dispatch_tick() -> None:
 
     Safe to call from the dispatcher loop or inline after enqueuing (it holds
     the persistence lock and starts at most one runner)."""
-    to_start = None
+    to_start = ""
     with _pipelines_lock():
         pipelines = _load_pipelines()
-        now = datetime.now().astimezone()
-        changed = False
+        changed = _promote_due_scheduled(pipelines, datetime.now().astimezone())
 
-        # 1. Scheduled -> queued (front) when due.
-        for p in pipelines:
-            if p.get("status") != "scheduled":
-                continue
-            sf = p.get("scheduled_for")
-            if not sf:
-                continue
-            try:
-                sf_dt = datetime.fromisoformat(sf.replace("Z", "+00:00"))
-            except ValueError:
-                continue
-            if sf_dt <= now:
-                p["status"] = "queued"
-                p["priority"] = True
-                p["queued_at"] = _now_iso()
-                p.setdefault("logs", []).append(
-                    f"[{p['queued_at']}] scheduled time reached -> queued (front of line)")
-                changed = True
-
-        # 2. Start the next job only if the single run slot is free.
-        if not any(p.get("status") == "running" for p in pipelines):
-            queued = [p for p in pipelines if p.get("status") == "queued"]
+        if not any(pipeline.get("status") == "running" for pipeline in pipelines):
+            queued = sorted((pipeline for pipeline in pipelines if pipeline.get("status") == "queued"),
+                            key=_queue_order)
             if queued:
-                # Priority (scheduled-due) first; within each group FIFO by when
-                # the job entered the queue.
-                queued.sort(key=lambda p: (
-                    not p.get("priority", False),
-                    p.get("queued_at") or p.get("created_at") or "",
-                ))
-                nxt = queued[0]
-                nxt["status"] = "running"
-                nxt["started_at"] = _now_iso()
-                nxt.setdefault("logs", []).append(
-                    f"[{nxt['started_at']}] dequeued -> running (run slot acquired)")
-                to_start = nxt["id"]
+                next_pipeline = queued[0]
+                started_at = _now_iso()
+                next_pipeline["status"] = "running"
+                next_pipeline["started_at"] = started_at
+                list_field(next_pipeline, "logs").append(
+                    f"[{started_at}] dequeued -> running (run slot acquired)")
+                to_start = text_field(next_pipeline, "id")
                 changed = True
 
         if changed:
@@ -1587,42 +1660,37 @@ def _dispatch_tick() -> None:
         _start_runner(to_start)
 
 
-_SCHEDULER_STARTED = False
+DISPATCH_INTERVAL_SEC = 2
+_SCHEDULER_STATE = {"started": False}
+
+
 def _ensure_pipeline_scheduler() -> None:
     """Start the singleton dispatcher thread on first call. It enforces a single
     running pipeline at a time and drains the queue in FIFO order (scheduled
     jobs that come due jump to the front). See `_dispatch_tick`."""
-    global _SCHEDULER_STARTED
-    if _SCHEDULER_STARTED:
+    if _SCHEDULER_STATE["started"]:
         return
-    _SCHEDULER_STARTED = True
-    import threading
+    _SCHEDULER_STATE["started"] = True
 
     def loop() -> None:
-        import time as _time
         while True:
-            try:
+            with contextlib.suppress(*RUNNER_ERRORS):
                 _dispatch_tick()
-            except Exception:
-                pass
-            try:
+            with contextlib.suppress(*RUNNER_ERRORS):
                 _check_group_completions()
-            except Exception:
-                pass
-            _time.sleep(2)
+            time.sleep(DISPATCH_INTERVAL_SEC)
 
     threading.Thread(target=loop, daemon=True, name="pipeline-dispatcher").start()
 
 
-def _load_pipelines() -> list:
+def _load_pipelines() -> list[JsonObject]:
     if not os.path.isfile(PIPELINES_FILE):
         return []
     try:
         with open(PIPELINES_FILE, encoding="utf-8") as pipelines_file:
-            pipelines_json = json.load(pipelines_file)
-        return pipelines_json if isinstance(pipelines_json, list) else []
+            return object_list(json.load(pipelines_file))
     except (OSError, ValueError) as exc:
-        bak = PIPELINES_FILE + ".bak"
+        backup_path = PIPELINES_FILE + ".bak"
         corrupt = (
             f"{PIPELINES_FILE}.corrupt."
             f"{datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')}.json"
@@ -1635,46 +1703,40 @@ def _load_pipelines() -> list:
             )
         except OSError:
             print(f"WARN: pipelines.json unreadable ({exc})", file=sys.stderr)
-        if os.path.isfile(bak):
+        if os.path.isfile(backup_path):
             try:
-                with open(bak, encoding="utf-8") as pipelines_file:
-                    pipelines_json = json.load(pipelines_file)
-                if isinstance(pipelines_json, list):
-                    print(
-                        f"WARN: restored {len(pipelines_json)} pipeline(s) from {bak}",
-                        file=sys.stderr,
-                    )
-                    return pipelines_json
+                with open(backup_path, encoding="utf-8") as pipelines_file:
+                    restored = json.load(pipelines_file)
             except (OSError, ValueError):
-                pass
+                return []
+            if isinstance(restored, list):
+                print(
+                    f"WARN: restored {len(restored)} pipeline(s) from {backup_path}",
+                    file=sys.stderr,
+                )
+                return object_list(restored)
         return []
 
 
-def _save_pipelines(pipelines: list) -> None:
+def _save_pipelines(pipelines: list[JsonObject]) -> None:
     """Atomic write so a crash mid-save doesn't truncate the file.
 
     Uses a unique temp path (not a fixed ``.tmp`` name) so concurrent writers
     can't interleave bytes into one partial file -- the corruption mode that
     produced keys like ``"scenari"est_runtime_sec"``."""
-    import tempfile
 
     dir_name = os.path.dirname(os.path.abspath(PIPELINES_FILE)) or "."
-    fd, tmp = tempfile.mkstemp(prefix=".pipelines.", suffix=".json.tmp", dir=dir_name)
+    handle, temp_path = tempfile.mkstemp(prefix=".pipelines.", suffix=".json.tmp", dir=dir_name)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(pipelines, f, indent=2)
+        with os.fdopen(handle, "w", encoding="utf-8") as temp_file:
+            json.dump(pipelines, temp_file, indent=2)
         if os.path.isfile(PIPELINES_FILE):
-            try:
-                import shutil
+            with contextlib.suppress(OSError):
                 shutil.copy2(PIPELINES_FILE, PIPELINES_FILE + ".bak")
-            except OSError:
-                pass
-        os.replace(tmp, PIPELINES_FILE)
-    except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        os.replace(temp_path, PIPELINES_FILE)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp_path)
         raise
 
 
@@ -1686,26 +1748,31 @@ def _new_group_id() -> str:
     return "grp_" + secrets.token_urlsafe(8).replace("-", "").replace("_", "")[:10]
 
 
-def _load_groups() -> dict:
+def _load_groups() -> dict[str, JsonObject]:
     if not os.path.isfile(GROUPS_FILE):
         return {}
     try:
         with open(GROUPS_FILE, encoding="utf-8") as groups_file:
-            groups_json = json.load(groups_file)
-        return groups_json if isinstance(groups_json, dict) else {}
+            return object_map(json.load(groups_file))
     except (OSError, ValueError):
         return {}
 
 
-def _save_groups(groups: dict) -> None:
+def _save_groups(groups: dict[str, JsonObject]) -> None:
     """Atomic write (mirrors _save_pipelines). Guard with _pipelines_lock()."""
-    tmp = GROUPS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(groups, f, indent=2)
-    os.replace(tmp, GROUPS_FILE)
+    temp_path = GROUPS_FILE + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as temp_file:
+        json.dump(groups, temp_file, indent=2)
+    os.replace(temp_path, GROUPS_FILE)
 
 
-def _create_group_record(group_id: str, group_name: str, member_records: list) -> None:
+GROUP_CONFIG_KEYS = (
+    "env", "parallel", "feature", "tests", "max_runtime_sec",
+    "scenario_retry", "scenario_count", "scenario_total", "est_runtime_sec")
+TERMINAL_STATUSES = ("finished", "failed", "cancelled")
+
+
+def _create_group_record(group_id: str, group_name: str, member_records: list[JsonObject]) -> None:
     """Persist a group record linking the N iteration pipelines. The shared
     config snapshot drives the group view's config strip (all iterations share
     the same config)."""
@@ -1717,10 +1784,8 @@ def _create_group_record(group_id: str, group_name: str, member_records: list) -
             "name":            group_name,
             "created_at":      _now_iso(),
             "iteration_count": len(member_records),
-            "member_ids":      [r["id"] for r in member_records],
-            "config": {k: sample.get(k) for k in (
-                "env", "parallel", "feature", "tests", "max_runtime_sec",
-                "scenario_retry", "scenario_count", "scenario_total", "est_runtime_sec")},
+            "member_ids":      [text_field(member, "id") for member in member_records],
+            "config": {config_key: sample.get(config_key) for config_key in GROUP_CONFIG_KEYS},
             "report_status":   "none",   # none | generating | ready | failed
             "report":          None,
             "report_error":    None,
@@ -1732,129 +1797,119 @@ def _check_group_completions() -> None:
     """Detect iteration groups whose every member reached a terminal state and
     auto-generate the aggregated perf report exactly once. Called by the
     dispatcher loop; the expensive generation runs in a worker thread."""
-    # The regression surface doesn't produce comparison reports.
     if not REPORTS_ENABLED:
         return
-    to_generate = []
+    to_generate: list[tuple[str, list[str]]] = []
     with _pipelines_lock():
         groups = _load_groups()
         if not groups:
             return
-        by_id = {p.get("id"): p for p in _load_pipelines()}
+        by_id = {text_field(pipeline, "id"): pipeline for pipeline in _load_pipelines()}
         changed = False
-        for gid, g in groups.items():
-            if g.get("report_status") != "none":
+        for group_id, group in groups.items():
+            if group.get("report_status") != "none":
                 continue
-            members = [by_id.get(mid) for mid in g.get("member_ids", [])]
-            members = [m for m in members if m]
-            if not members or not all(
-                    m.get("status") in ("finished", "failed", "cancelled") for m in members):
+            members = [by_id[member_id] for member_id in string_list(group.get("member_ids")) if member_id in by_id]
+            if not members or not all(member.get("status") in TERMINAL_STATUSES for member in members):
                 continue
-            g["report_status"] = "generating"
-            g["report_error"] = None
+            group["report_status"] = "generating"
+            group["report_error"] = None
             changed = True
-            to_generate.append((gid, [m.get("rp_url") for m in members if m.get("rp_url")]))
+            to_generate.append((group_id, [text_field(member, "rp_url") for member in members if member.get("rp_url")]))
         if changed:
             _save_groups(groups)
-    for gid, urls in to_generate:
-        _start_group_report(gid, urls)
+    for group_id, urls in to_generate:
+        _start_group_report(group_id, urls)
 
 
-def _start_group_report(group_id: str, urls: list) -> None:
-    import threading
+def _start_group_report(group_id: str, urls: list[str]) -> None:
     threading.Thread(target=_run_group_report, args=(group_id, list(urls)),
                      daemon=True, name=f"group-report-{group_id}").start()
 
 
-def _run_group_report(group_id: str, urls: list) -> None:
+def _update_group(group_id: str, **changes: JsonValue) -> None:
+    with _pipelines_lock():
+        groups = _load_groups()
+        group = groups.get(group_id)
+        if group is not None:
+            group.update(changes)
+            _save_groups(groups)
+
+
+def _run_group_report(group_id: str, urls: list[str]) -> None:
     """Generate the aggregated password-protected perf report for a finished
     group from its members' Report Portal launch links. Worker thread (the
     generation does network I/O to Report Portal). Reuses _run_generation, so
     the report is AES-256-GCM encrypted and stored under reports/ exactly like
     a manual Generate-tab report. The one-time password is kept in memory."""
-    seen, deduped = set(), []
-    for u in urls:
-        if u and u not in seen:
-            seen.add(u)
-            deduped.append(u)
+    deduped = list(dict.fromkeys(url for url in urls if url))
     dropped = max(0, len(deduped) - GROUP_REPORT_MAX_LAUNCHES)
     deduped = deduped[:GROUP_REPORT_MAX_LAUNCHES]
     with _pipelines_lock():
-        g0 = _load_groups().get(group_id) or {}
-        by_id = {p.get("id"): p for p in _load_pipelines()}
-        members0 = [by_id.get(mid) for mid in (g0.get("member_ids") or [])]
-    dbx_dir = g0.get("report_dbx_dir") or None
-    dbx_temp = bool(g0.get("report_dbx_temp"))
-    run_window = _iter_run_window(members0)
+        group_snapshot = _load_groups().get(group_id) or {}
+        by_id = {text_field(pipeline, "id"): pipeline for pipeline in _load_pipelines()}
+        members_snapshot = [by_id.get(member_id) for member_id in string_list(group_snapshot.get("member_ids"))]
+    dbx_dir = text_field(group_snapshot, "report_dbx_dir") or None
+    dbx_temp = bool(group_snapshot.get("report_dbx_temp"))
+    run_window = _iter_run_window(members_snapshot)
     try:
         if not deduped:
-            raise RuntimeError(
+            raise NoLaunchesError(
                 "no Report Portal launches were produced by this group's runs "
                 "(RP disabled / token missing, or no run reached a launch)")
-        result = _run_generation(deduped, databricks_log_dir=dbx_dir,
-                                 run_window=run_window)  # dict incl. report_password
-        password = result.pop("report_password", None)
-        result["dropped_launches"] = dropped
-        result["has_databricks"] = bool(dbx_dir)
-        with _pipelines_lock():
-            groups = _load_groups()
-            g = groups.get(group_id)
-            if g is not None:
-                g["report_status"] = "ready"
-                g["report"] = result
-                g["report_error"] = None
-                _save_groups(groups)
-        if password:
+        generated = _run_generation(deduped, databricks_log_dir=dbx_dir,
+                                    run_window=run_window)
+        password = generated.pop("report_password", None)
+        generated["dropped_launches"] = dropped
+        generated["has_databricks"] = bool(dbx_dir)
+        _update_group(group_id, report_status="ready", report=generated, report_error=None)
+        if isinstance(password, str) and password:
             _group_report_passwords[group_id] = password
-    except Exception as exc:
-        with _pipelines_lock():
-            groups = _load_groups()
-            g = groups.get(group_id)
-            if g is not None:
-                g["report_status"] = "failed"
-                g["report_error"] = f"{type(exc).__name__}: {exc}"
-                _save_groups(groups)
+    except GENERATION_ERRORS as exc:
+        _update_group(group_id, report_status="failed", report_error=f"{type(exc).__name__}: {exc}")
     finally:
-        # Remove the materialized upload tempdir and clear the marker so a later
-        # auto-regen doesn't point at a deleted dir.
         if dbx_temp and dbx_dir:
-            import shutil
             shutil.rmtree(dbx_dir, ignore_errors=True)
             with _pipelines_lock():
                 groups = _load_groups()
-                g = groups.get(group_id)
-                if g is not None and g.get("report_dbx_temp"):
-                    g["report_dbx_dir"] = None
-                    g["report_dbx_temp"] = False
+                group = groups.get(group_id)
+                if group is not None and group.get("report_dbx_temp"):
+                    group["report_dbx_dir"] = None
+                    group["report_dbx_temp"] = False
                     _save_groups(groups)
 
 
-def _cleanup_pipelines(statuses=("failed",)) -> dict:
+class NoLaunchesError(RuntimeError):
+    pass
+
+
+def _cleanup_pipelines(statuses: tuple[str, ...] = ("failed",)) -> dict[str, int]:
     """Remove pipelines in the given terminal statuses (default: failed). Never
     removes a running/queued/scheduled job. Prunes group member refs and drops
     groups left with no members. Returns counts."""
-    statuses = tuple(s for s in statuses if s in ("failed", "finished", "cancelled"))
+    statuses = tuple(status for status in statuses if status in TERMINAL_STATUSES)
     if not statuses:
         return {"removed": 0, "groups_removed": 0}
     with _pipelines_lock():
         pipelines = _load_pipelines()
-        keep = [p for p in pipelines if p.get("status") not in statuses]
+        keep = [pipeline for pipeline in pipelines if pipeline.get("status") not in statuses]
         removed = len(pipelines) - len(keep)
         if removed:
             _save_pipelines(keep)
-        live_ids = {p.get("id") for p in keep}
+        live_ids = {pipeline.get("id") for pipeline in keep}
         groups = _load_groups()
         groups_removed = 0
         changed = False
-        for gid in list(groups.keys()):
-            mids = [m for m in groups[gid].get("member_ids", []) if m in live_ids]
-            if not mids:
-                del groups[gid]
-                _group_report_passwords.pop(gid, None)
+        for group_id in list(groups):
+            member_ids = string_list(groups[group_id].get("member_ids"))
+            live_members = [member_id for member_id in member_ids if member_id in live_ids]
+            if not live_members:
+                del groups[group_id]
+                _group_report_passwords.pop(group_id, None)
                 groups_removed += 1
                 changed = True
-            elif len(mids) != len(groups[gid].get("member_ids", [])):
-                groups[gid]["member_ids"] = mids
+            elif len(live_members) != len(member_ids):
+                groups[group_id]["member_ids"] = list(live_members)
                 changed = True
         if changed:
             _save_groups(groups)
@@ -1867,148 +1922,142 @@ def _reconcile_orphan_groups() -> int:
     already terminal). Any in-memory password died with the old process."""
     with _pipelines_lock():
         groups = _load_groups()
-        n = 0
-        for g in groups.values():
-            if g.get("report_status") == "generating":
-                g["report_status"] = "none"
-                n += 1
-        if n:
+        reconciled = 0
+        for group in groups.values():
+            if group.get("report_status") == "generating":
+                group["report_status"] = "none"
+                reconciled += 1
+        if reconciled:
             _save_groups(groups)
-        return n
+        return reconciled
 
 
 def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _create_pipeline(cfg: dict, iteration_index: int = 1, iteration_count: int = 1,
-                     group_id: str | None = None,
-                     group_name: str | None = None,
-                     *, persist: bool = True) -> dict:
-    """Build a new pipeline record from the run config posted by the SPA,
-    persist it, and return the full record. When part of a multi-iteration
-    burst, ``iteration_index`` / ``iteration_count`` drive name suffixing
-    (e.g. ``nightly-smoke-1``, ``nightly-smoke-2``) and ``group_id`` links the
-    iterations into one report package (see [groups.json])."""
-    kind = cfg.get("kind") if cfg.get("kind") in _PIPELINE_KINDS else "now"
-    now = datetime.now().astimezone()
-    if kind == "now":
-        # `now` jobs enter the queue immediately; the dispatcher promotes one to
-        # `running` when the single run slot is free (FIFO).
-        status, started_at, scheduled_for = "queued", None, None
-    else:
-        status, started_at = "scheduled", None
-        # Honour a client-provided scheduled_for (from the datetime modal) if
-        # it parses; otherwise fall back to "now + 1h".
-        scheduled_str = cfg.get("scheduled_for")
-        scheduled_for = None
-        if scheduled_str:
-            try:
-                parsed = datetime.fromisoformat(str(scheduled_str).replace("Z", "+00:00"))
-                scheduled_for = parsed.astimezone().isoformat(timespec="seconds")
-            except (ValueError, TypeError):
-                scheduled_for = None
-        if not scheduled_for:
-            scheduled_for = (now + timedelta(hours=1)).isoformat(timespec="seconds")
+MAX_PARALLEL = 6
+DEFAULT_PARALLEL = 2
+SCHEDULE_DEFAULT_DELAY_HOURS = 1
 
-    # For grouped bursts use the caller-provided stable group_name as the base
-    # so every iteration shares one prefix; otherwise fall back to cfg/default.
-    name = (group_name or cfg.get("name") or "").strip()
-    if not name:
-        # Generate a sensible default name.
-        name = f"{kind}-{now.strftime('%Y%m%d-%H%M%S')}"
-    # When the user requested >1 iteration, suffix the name so each pipeline
-    # is individually identifiable in the queue.
-    if iteration_count > 1:
-        name = f"{name}-{iteration_index}"
 
-    record = {
-        "id":            _new_pipeline_id(),
-        "name":          name,
-        "status":        status,
-        "kind":          kind,
-        "env":           (cfg.get("env") or "prod").lower(),
-        "parallel":      max(1, min(6, int(cfg.get("parallel") or 2))),
-        "feature":       (cfg.get("feature") or "").strip(),
-        "tests":         (cfg.get("tests") or "").strip(),
-        # Regression-only: which preconfigured suite to run, and whether to run
-        # just a seeded 20% random subset. Ignored by the perf profile.
-        "preset":        (cfg.get("preset") or "").strip(),
-        "random20":      bool(cfg.get("random20")),
-        "max_runtime_sec": _clamp_max_runtime_sec(cfg.get("max_runtime_min")),
-        "scenario_retry": _clamp_scenario_retry(cfg.get("scenario_retry")),
-        "group_id":      group_id,
-        "group_name":    group_name,
-        "iteration_index": iteration_index,
-        "iteration_count": iteration_count,
-        "created_at":    now.isoformat(timespec="seconds"),
-        "scheduled_for": scheduled_for,
-        "queued_at":     now.isoformat(timespec="seconds") if kind == "now" else None,
-        "priority":      False,
-        "started_at":    started_at,
-        "finished_at":   None,
-        "rp_url":        None,
-        "logs": [
-            f"[{_now_iso()}] pipeline created: id={record_id_placeholder()}"
-        ],
-    }
-    # Reify the log line with the real ID now that we have one.
-    record["logs"][0] = (
-        f"[{record['created_at']}] pipeline {record['id']} created "
-        f"(kind={kind}, env={record['env']}, parallel={record['parallel']})"
-    )
-    if record["feature"]:
-        record["logs"].append(f"[{record['created_at']}] feature: {record['feature']}")
-    if record["tests"]:
-        record["logs"].append(f"[{record['created_at']}] tests filter: {record['tests']}")
-    record["logs"].append(
-        f"[{record['created_at']}] max runtime: {record['max_runtime_sec']}s "
-        f"({record['max_runtime_sec'] // 60} min) -- watchdog kills the run past this"
-    )
-    record["logs"].append(
-        f"[{record['created_at']}] scenario retries: {record['scenario_retry']} "
-        f"attempt(s) per scenario (IFP_SCENARIO_RETRY; 1 = no retry)"
-    )
+def _scheduled_for(cfg: JsonObject, now: datetime) -> str:
+    scheduled_str = cfg.get("scheduled_for")
+    if scheduled_str:
+        try:
+            parsed = datetime.fromisoformat(str(scheduled_str).replace("Z", "+00:00"))
+            return parsed.astimezone().isoformat(timespec="seconds")
+        except (ValueError, TypeError):
+            pass
+    return (now + timedelta(hours=SCHEDULE_DEFAULT_DELAY_HOURS)).isoformat(timespec="seconds")
 
-    # Pre-run discovery + a rough duration estimate for the job-config panel.
-    # @perf scenarios all live in one feature, and feature-scheme parallelism
-    # can't split one file, so effective parallelism is the number of distinct
-    # selected feature files (capped by the thread count) -- usually 1.
-    disco = _discover_perf_scenarios(record["tests"])
-    if disco:
-        run_n = disco["running"]
-        files_with_sel = sum(1 for _rel, _perf, run in disco["per_file"] if run)
-        eff_par = max(1, min(record["parallel"], files_with_sel or 1))
-        # Fixed per-iteration overhead + scenario time spread across the effective
-        # parallelism (scenarios divide, overhead doesn't).
-        est_sec = int(EST_FIXED_OVERHEAD_SEC + -(-(run_n * EST_SEC_PER_SCENARIO) // eff_par)) if run_n else 0
-        record["scenario_count"] = run_n            # filter-aware: what actually runs
-        record["scenario_total"] = disco["total"]
-        record["scenario_files"] = files_with_sel
-        record["effective_parallel"] = eff_par
-        record["est_runtime_sec"] = est_sec
-        filt = " (Tests filter applied)" if disco["has_filter"] else ""
-        record["logs"].append(
-            f"[{record['created_at']}] discovered {disco['perf']} @perf scenario(s) "
-            f"(of {disco['total']} in api_tests); RUNNING {run_n}{filt} across "
-            f"{files_with_sel} file(s); effective parallelism {eff_par} -> "
-            f"est. runtime ~{max(1, round(est_sec / 60))} min "
-            f"(@~{EST_SEC_PER_SCENARIO:g}s/scenario, retries excluded)"
-        )
-    else:
+
+def _discovery_fields(record: JsonObject, tests: str, parallel: int, created_at: str) -> None:
+    logs = list_field(record, "logs")
+    disco = _discover_perf_scenarios(tests)
+    if disco is None:
         record["scenario_count"] = None
         record["scenario_total"] = None
         record["scenario_files"] = None
         record["effective_parallel"] = None
         record["est_runtime_sec"] = None
+        return
+    run_n = disco.running
+    files_with_sel = sum(1 for _rel, _perf, run in disco.per_file if run)
+    eff_par = max(1, min(parallel, files_with_sel or 1))
+    est_sec = int(EST_FIXED_OVERHEAD_SEC + -(-(run_n * EST_SEC_PER_SCENARIO) // eff_par)) if run_n else 0
+    record["scenario_count"] = run_n
+    record["scenario_total"] = disco.total
+    record["scenario_files"] = files_with_sel
+    record["effective_parallel"] = eff_par
+    record["est_runtime_sec"] = est_sec
+    filt = " (Tests filter applied)" if disco.has_filter else ""
+    logs.append(
+        f"[{created_at}] discovered {disco.perf} @perf scenario(s) "
+        f"(of {disco.total} in api_tests); RUNNING {run_n}{filt} across "
+        f"{files_with_sel} file(s); effective parallelism {eff_par} -> "
+        f"est. runtime ~{max(1, round(est_sec / SECONDS_PER_MINUTE))} min "
+        f"(@~{EST_SEC_PER_SCENARIO:g}s/scenario, retries excluded)"
+    )
 
-    if status == "queued":
-        record["logs"].append(
-            f"[{record['created_at']}] state: queued (waiting for the run slot, FIFO)")
+
+def _create_pipeline(cfg: JsonObject, iteration_index: int = 1, iteration_count: int = 1,
+                     group_id: str | None = None,
+                     group_name: str | None = None,
+                     *, persist: bool = True) -> JsonObject:
+    """Build a new pipeline record from the run config posted by the SPA,
+    persist it, and return the full record. When part of a multi-iteration
+    burst, ``iteration_index`` / ``iteration_count`` drive name suffixing
+    (e.g. ``nightly-smoke-1``, ``nightly-smoke-2``) and ``group_id`` links the
+    iterations into one report package (see [groups.json])."""
+    kind = text_field(cfg, "kind") if cfg.get("kind") in _PIPELINE_KINDS else "now"
+    now = datetime.now().astimezone()
+    created_at = now.isoformat(timespec="seconds")
+    if kind == "now":
+        status, scheduled_for = "queued", None
     else:
-        record["logs"].append(
-            f"[{record['created_at']}] state: scheduled for {scheduled_for}"
-        )
+        status, scheduled_for = "scheduled", _scheduled_for(cfg, now)
+
+    title = (group_name or text_field(cfg, "name")).strip()
+    if not title:
+        title = f"{kind}-{now.strftime('%Y%m%d-%H%M%S')}"
+    if iteration_count > 1:
+        title = f"{title}-{iteration_index}"
+
+    env = (text_field(cfg, "env") or "prod").lower()
+    parallel = max(1, min(MAX_PARALLEL, int_field(cfg, "parallel") or DEFAULT_PARALLEL))
+    feature = text_field(cfg, "feature").strip()
+    tests = text_field(cfg, "tests").strip()
+    max_runtime_sec = _clamp_max_runtime_sec(cfg.get("max_runtime_min"))
+    scenario_retry = _clamp_scenario_retry(cfg.get("scenario_retry"))
+    pipeline_id = _new_pipeline_id()
+    logs: list[JsonValue] = [(
+        f"[{created_at}] pipeline {pipeline_id} created "
+        f"(kind={kind}, env={env}, parallel={parallel})"
+    )]
+    if feature:
+        logs.append(f"[{created_at}] feature: {feature}")
+    if tests:
+        logs.append(f"[{created_at}] tests filter: {tests}")
+    logs.append(
+        f"[{created_at}] max runtime: {max_runtime_sec}s "
+        f"({max_runtime_sec // SECONDS_PER_MINUTE} min) -- watchdog kills the run past this"
+    )
+    logs.append(
+        f"[{created_at}] scenario retries: {scenario_retry} "
+        f"attempt(s) per scenario (IFP_SCENARIO_RETRY; 1 = no retry)"
+    )
+    record: JsonObject = {
+        "id":            pipeline_id,
+        "name":          title,
+        "status":        status,
+        "kind":          kind,
+        "env":           env,
+        "parallel":      parallel,
+        "feature":       feature,
+        "tests":         tests,
+        "preset":        text_field(cfg, "preset").strip(),
+        "random20":      bool(cfg.get("random20")),
+        "max_runtime_sec": max_runtime_sec,
+        "scenario_retry": scenario_retry,
+        "group_id":      group_id,
+        "group_name":    group_name,
+        "iteration_index": iteration_index,
+        "iteration_count": iteration_count,
+        "created_at":    created_at,
+        "scheduled_for": scheduled_for,
+        "queued_at":     created_at if kind == "now" else None,
+        "priority":      False,
+        "started_at":    None,
+        "finished_at":   None,
+        "rp_url":        None,
+        "logs":          logs,
+    }
+    _discovery_fields(record, tests, parallel, created_at)
+    if status == "queued":
+        logs.append(f"[{created_at}] state: queued (waiting for the run slot, FIFO)")
+    else:
+        logs.append(f"[{created_at}] state: scheduled for {scheduled_for}")
 
     if persist:
         with _pipelines_lock():
@@ -2018,13 +2067,7 @@ def _create_pipeline(cfg: dict, iteration_index: int = 1, iteration_count: int =
     return record
 
 
-def record_id_placeholder() -> str:
-    # Tiny shim so the f-string above stays readable; the value is replaced
-    # immediately after with record["id"].
-    return "?"
-
-
-def _discover_environments() -> list:
+def _discover_environments() -> list[str]:
     """Read tests/.envrc and extract environment names from variable suffixes.
 
     Matches variable names ending in `_dev`, `_qa`, `_staging`, `_preprod`,
@@ -2032,12 +2075,11 @@ def _discover_environments() -> list:
     environment each credential belongs to. Returns the unique env names in
     a stable canonical order (most-stable → least-stable, prod first).
     """
-    import re
     canonical_order = ["prod", "preprod", "staging", "uat", "qa", "dev"]
     envrc_path = os.path.join(TESTS_DIR, "tests", ".envrc")
     if not os.path.isfile(envrc_path):
         return ["prod"]
-    found: set = set()
+    found: set[str] = set()
     pat = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", re.MULTILINE)
     try:
         with open(envrc_path, encoding="utf-8", errors="replace") as envrc_file:
@@ -2061,32 +2103,43 @@ def _discover_environments() -> list:
     return [e for e in canonical_order if e in found]
 
 
-def _build_tests_tree(root: str) -> dict:
+@dataclass
+class _TreeNode:
+    label: str
+    kind: str
+    rel_path: str
+    size: int = 0
+    children: list[_TreeNode] = field(default_factory=list)
+
+    def as_json(self) -> JsonObject:
+        if self.kind == "dir":
+            return {"name": self.label, "type": self.kind, "path": self.rel_path,
+                    "children": [child.as_json() for child in self.children]}
+        return {"name": self.label, "type": self.kind, "path": self.rel_path, "size": self.size}
+
+
+def _tree_node(abs_path: str, rel: str) -> _TreeNode:
+    label = os.path.basename(abs_path) or rel or "(root)"
+    if not os.path.isdir(abs_path):
+        return _TreeNode(label, "file", rel, os.path.getsize(abs_path) if os.path.exists(abs_path) else 0)
+    try:
+        entries = sorted(os.listdir(abs_path), key=str.lower)
+    except OSError:
+        entries = []
+    children = [
+        _tree_node(os.path.join(abs_path, entry), os.path.join(rel, entry) if rel else entry)
+        for entry in entries
+        if not entry.startswith(".DS_Store") and entry not in _TESTS_SKIP_DIRS
+    ]
+    children.sort(key=lambda child: (0 if child.kind == "dir" else 1, child.label.lower()))
+    return _TreeNode(label, "dir", rel, 0, children)
+
+
+def _build_tests_tree(root: str) -> JsonObject:
     """Walk TESTS_DIR and return a nested dict {name, type, path, children?}.
     Folders are listed before files; both alphabetised. Skips common
     machine-generated directories so the UI stays tidy."""
-    def _node(abs_path: str, rel: str) -> dict:
-        name = os.path.basename(abs_path) or rel or "(root)"
-        if os.path.isdir(abs_path):
-            children = []
-            try:
-                entries = sorted(os.listdir(abs_path), key=str.lower)
-            except OSError:
-                entries = []
-            for entry in entries:
-                if entry.startswith(".DS_Store"):
-                    continue
-                if entry in _TESTS_SKIP_DIRS:
-                    continue
-                child_abs = os.path.join(abs_path, entry)
-                child_rel = os.path.join(rel, entry) if rel else entry
-                children.append(_node(child_abs, child_rel))
-            # Folders first, then files, each alphabetical.
-            children.sort(key=lambda n: (0 if n["type"] == "dir" else 1, n["name"].lower()))
-            return {"name": name, "type": "dir", "path": rel, "children": children}
-        return {"name": name, "type": "file", "path": rel,
-                "size": os.path.getsize(abs_path) if os.path.exists(abs_path) else 0}
-    return _node(os.path.realpath(root), "")
+    return _tree_node(os.path.realpath(root), "").as_json()
 
 
 def _ensure_reports_dir() -> None:
@@ -2345,12 +2398,10 @@ def _restyle_report_html(html: str) -> str | None:
         )
 
     new_style_block = f"<style>\n        {REPORT_CSS_BASE}{grid_extra}\n    </style>"
-    new_html = _STYLE_BLOCK_RE.sub(new_style_block, html, count=1)
-    new_html = new_html.replace(_LEGACY_LOCK_EMOJI, _NEW_LOCK_HEADER)
-    return new_html
+    return _STYLE_BLOCK_RE.sub(new_style_block, html, count=1).replace(_LEGACY_LOCK_EMOJI, _NEW_LOCK_HEADER)
 
 
-def _backfill_legacy_reports(log=print) -> dict:
+def _backfill_legacy_reports(log: Callable[[str], object] = print) -> dict[str, int]:
     """Walk ``REPORTS_DIR`` once and bring every legacy report up to spec:
 
     1. Replace the report's ``<style>`` block with ``REPORT_CSS_BASE`` so
@@ -2451,14 +2502,14 @@ def _new_report_id(generated_at: datetime, num_launches: int) -> str:
     return f"{ts}-{num_launches}launches"
 
 
-def _list_reports() -> dict:
+def _list_reports() -> JsonObject:
     """Walk ``reports/`` and return ``{"sprints": [...]}`` ready for the
     SPA's reports sidebar. Each sprint contains its reports sorted
     newest-first; sprints are sorted newest-first too."""
     if not os.path.isdir(REPORTS_DIR):
         return {"sprints": []}
 
-    sprints_by_dir: dict[str, list[dict]] = {}
+    sprints_by_dir: dict[str, list[JsonObject]] = {}
     for sprint_dirname in os.listdir(REPORTS_DIR):
         sprint_path = os.path.join(REPORTS_DIR, sprint_dirname)
         if not os.path.isdir(sprint_path):
@@ -2469,50 +2520,48 @@ def _list_reports() -> dict:
             if not os.path.isfile(meta_path):
                 continue
             try:
-                with open(meta_path) as fp:
-                    meta = json.load(fp)
+                with open(meta_path) as meta_file:
+                    loaded_meta = json.load(meta_file)
             except (OSError, ValueError):
                 continue
+            meta: JsonObject = loaded_meta if isinstance(loaded_meta, dict) else {}
             # Lazy backfill: older reports (generated before share-hash
             # was a thing) don't have one yet. Generate + persist now
             # so future requests are stable.
             if not meta.get("share_hash"):
                 meta["share_hash"] = _generate_share_hash()
-                try:
-                    with open(meta_path, "w") as fp:
-                        json.dump(meta, fp, indent=2)
-                except OSError:
-                    pass
-            share_hash = meta["share_hash"]
+                with contextlib.suppress(OSError), open(meta_path, "w") as meta_file:
+                    json.dump(meta, meta_file, indent=2)
+            share_hash = text_field(meta, "share_hash")
             sprints_by_dir.setdefault(sprint_dirname, []).append({
                 "id":           report_dirname,
                 "sprint":       sprint_dirname,
                 "share_hash":   share_hash,
                 "share_url":    f"{BASE_PATH}/r/{share_hash}",
-                "title":        meta.get("title", report_dirname),
+                "title":        text_field(meta, "title", report_dirname),
                 "generated_at": meta.get("generated_at"),
                 "num_launches": meta.get("num_launches"),
                 "url":          f"{BASE_PATH}/reports/{sprint_dirname}/{report_dirname}/index.html",
             })
 
-    out_sprints = []
-    for sprint_dirname, items in sprints_by_dir.items():
+    dated_sprints: list[tuple[date, JsonObject]] = []
+    for sprint_dirname, sprint_reports in sprints_by_dir.items():
         try:
             start_iso, end_iso = sprint_dirname.split("_")
             start = date.fromisoformat(start_iso)
             end   = date.fromisoformat(end_iso)
         except ValueError:
             continue
-        items.sort(key=lambda r: r.get("generated_at") or "", reverse=True)
-        out_sprints.append({
+        sprint_reports.sort(key=lambda report: text_field(report, "generated_at"), reverse=True)
+        dated_sprints.append((start, {
             "dirname": sprint_dirname,
             "start":   start.isoformat(),
             "end":     end.isoformat(),
             "label":   _sprint_label(start, end),
-            "reports": items,
-        })
-    out_sprints.sort(key=lambda s: s["start"], reverse=True)
-    return {"sprints": out_sprints}
+            "reports": list(sprint_reports),
+        }))
+    dated_sprints.sort(key=lambda dated: dated[0], reverse=True)
+    return {"sprints": [sprint for _start, sprint in dated_sprints]}
 
 
 def _generate_share_hash() -> str:
@@ -2525,13 +2574,13 @@ def _generate_share_hash() -> str:
     return secrets.token_urlsafe(8)
 
 
-def _iter_run_window(members: list) -> tuple:
+def _iter_run_window(members: list[JsonObject | None]) -> tuple[str | None, str | None]:
     """Wall-clock run window for a set of pipeline records: earliest member
     ``started_at`` and latest ``finished_at``. Either element is ``None`` if no
     member has started / finished yet. ISO timestamps share one host/format here,
     so lexical min/max matches chronological order."""
-    starts = [m.get("started_at") for m in members if m and m.get("started_at")]
-    ends = [m.get("finished_at") for m in members if m and m.get("finished_at")]
+    starts = [text_field(member, "started_at") for member in members if member and member.get("started_at")]
+    ends = [text_field(member, "finished_at") for member in members if member and member.get("finished_at")]
     return (min(starts) if starts else None, max(ends) if ends else None)
 
 
@@ -2542,23 +2591,23 @@ def _format_run_window(start_iso: str | None, end_iso: str | None) -> str | None
     if not start_iso and not end_iso:
         return None
 
-    def _parse(s):
+    def _parse(iso_text: str | None) -> datetime | None:
         try:
-            return datetime.fromisoformat(s)
-        except Exception:
+            return datetime.fromisoformat(iso_text or "")
+        except ValueError:
             return None
 
-    def _off(dt):
-        o = dt.strftime('%z')  # e.g. +0200 (empty if naive)
-        return f" (UTC{o[:3]}:{o[3:]})" if o else ""
+    def _off(moment: datetime) -> str:
+        offset = moment.strftime('%z')  # e.g. +0200 (empty if naive)
+        return f" (UTC{offset[:3]}:{offset[3:]})" if offset else ""
 
-    s_dt, e_dt = _parse(start_iso), _parse(end_iso)
-    if s_dt and e_dt:
-        tz = _off(s_dt)
-        if s_dt.date() == e_dt.date():
-            return f"{s_dt.strftime('%Y-%m-%d %H:%M:%S')} → {e_dt.strftime('%H:%M:%S')}{tz}"
-        return f"{s_dt.strftime('%Y-%m-%d %H:%M:%S')} → {e_dt.strftime('%Y-%m-%d %H:%M:%S')}{tz}"
-    only = s_dt or e_dt
+    start_dt, end_dt = _parse(start_iso), _parse(end_iso)
+    if start_dt and end_dt:
+        zone = _off(start_dt)
+        if start_dt.date() == end_dt.date():
+            return f"{start_dt.strftime('%Y-%m-%d %H:%M:%S')} → {end_dt.strftime('%H:%M:%S')}{zone}"
+        return f"{start_dt.strftime('%Y-%m-%d %H:%M:%S')} → {end_dt.strftime('%Y-%m-%d %H:%M:%S')}{zone}"
+    only = start_dt or end_dt
     return (only.strftime('%Y-%m-%d %H:%M:%S') + _off(only)) if only else (start_iso or end_iso)
 
 
@@ -2584,9 +2633,9 @@ def _inject_run_window(html: str, start_iso: str | None, end_iso: str | None) ->
     return html[:pos] + banner + html[pos:]
 
 
-def _save_report(html: str, urls: list, analyzer_meta: dict, report_password: str,
-                 dbx_log_dir: str | None = None,
-                 run_window: tuple | None = None) -> dict:
+def _save_report(html: str, urls: list[str], analyzer_meta: ReportMeta, report_password: str,
+                 *, dbx_log_dir: str | None = None,
+                 run_window: tuple[str | None, str | None] | None = None) -> JsonObject:
     """Persist a generated report to disk and return the public list entry.
 
     SECURITY-REVIEW: ``report_password`` is the AES-256-GCM password the
@@ -2602,7 +2651,7 @@ def _save_report(html: str, urls: list, analyzer_meta: dict, report_password: st
     sprint_path = os.path.join(REPORTS_DIR, sprint_dirname)
     os.makedirs(sprint_path, exist_ok=True)
 
-    num_launches = int(analyzer_meta.get("num_launches", len(urls)))
+    num_launches = analyzer_meta["num_launches"]
     report_id = _new_report_id(now_la, num_launches)
     share_hash = _generate_share_hash()
     report_path = os.path.join(sprint_path, report_id)
@@ -2619,7 +2668,6 @@ def _save_report(html: str, urls: list, analyzer_meta: dict, report_password: st
     databricks_files_saved = 0
     databricks_bytes_saved = 0
     if dbx_log_dir and os.path.isdir(dbx_log_dir):
-        import shutil
         dst = os.path.join(report_path, "databricks_logs")
         os.makedirs(dst, exist_ok=True)
         for fname in sorted(os.listdir(dbx_log_dir)):
@@ -2645,7 +2693,13 @@ def _save_report(html: str, urls: list, analyzer_meta: dict, report_password: st
         "run_finished_at": rw_end,
         "run_window":      rw_label,
         "urls":         urls,
-        "analyzer":     analyzer_meta,
+        "analyzer":     {
+            "mode": analyzer_meta["mode"],
+            "num_launches": analyzer_meta["num_launches"],
+            "launch_ids": list(analyzer_meta["launch_ids"]),
+            "labels": list(analyzer_meta["labels"]),
+            "endpoints": analyzer_meta["endpoints"],
+        },
         "databricks": {
             "files_saved": databricks_files_saved,
             "bytes_saved": databricks_bytes_saved,
@@ -2704,13 +2758,12 @@ def _rp_envrc_path() -> str | None:
     return None
 
 
-def _parse_envrc(path: str) -> dict:
+def _parse_envrc(path: str) -> dict[str, str]:
     """Best-effort parse of `export KEY=value` lines for the RP/DD credential
     keys. Pure text parsing -- never executes the file. Skips values that need
     shell evaluation ($(...), backticks, ${...})."""
-    import re as _re
-    out = {}
-    pat = _re.compile(r"^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
+    parsed: dict[str, str] = {}
+    pat = re.compile(r"^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
     try:
         with open(path, encoding="utf-8", errors="replace") as source_file:
             for source_line in source_file:
@@ -2724,10 +2777,10 @@ def _parse_envrc(path: str) -> dict:
                     line_value = line_value[1:-1]
                 if "$(" in line_value or "`" in line_value or line_value.startswith("$"):
                     continue
-                out[line_match.group(1)] = line_value
+                parsed[line_match.group(1)] = line_value
     except OSError:
         return {}
-    return out
+    return parsed
 
 
 def _ensure_rp_credentials() -> None:
@@ -2744,8 +2797,7 @@ def _ensure_rp_credentials() -> None:
             for k in _RP_ENVRC_KEYS:
                 if vals.get(k) and not os.environ.get(k):
                     os.environ[k] = vals[k]
-    import sys as _sys
-    mod = _sys.modules.get("rp_perf_report.analyzer") or _sys.modules.get("analyzer")
+    mod = sys.modules.get("rp_perf_report.analyzer") or sys.modules.get("analyzer")
     if mod is not None:
         for env_key, attr in (("RP_TOKEN", "TOKEN"), ("RP_API_BASE", "API_BASE"),
                               ("DISNEY_DD_API_KEY", "DD_API_KEY"),
@@ -2755,15 +2807,15 @@ def _ensure_rp_credentials() -> None:
                 setattr(mod, attr, val)
 
 
-def _run_generation(urls: list, payload_key: str | None = None,
+def _run_generation(urls: list[str], payload_key: str | None = None,
                     databricks_log_dir: str | None = None,
-                    run_window: tuple | None = None) -> dict:
+                    run_window: tuple[str | None, str | None] | None = None) -> JsonObject:
     _ensure_rp_credentials()
     report_password = _generate_report_password()
     html, meta = generate_report_for_urls(
         urls,
         payload_key=payload_key,
-        log=lambda m: None,
+        log=lambda _message: None,
         report_password=report_password,
         databricks_log_dir=databricks_log_dir,
     )
@@ -2779,39 +2831,33 @@ def _run_generation(urls: list, payload_key: str | None = None,
 _DBX_FILENAME_PREFIXES = ("log4j-", "stdout", "stderr")
 
 
-def _materialize_databricks_uploads(files: list) -> str | None:
+def _materialize_databricks_uploads(files: list[JsonValue]) -> str | None:
     """Decode a list of {name, data_b64} dicts into a fresh tempdir. Returns
     the directory path, or None if no recognized files were provided. The
     caller is responsible for shutil.rmtree() on the returned path."""
-    if not isinstance(files, list) or not files:
+    if not files:
         return None
-    import base64
-    import os
-    import tempfile
 
     tmpdir = tempfile.mkdtemp(prefix="dokimos_dbx_")
     written = 0
-    for f in files:
-        if not isinstance(f, dict):
-            continue
-        name = os.path.basename(str(f.get("name") or ""))
+    for upload in object_list(files):
+        upload_name = os.path.basename(text_field(upload, "name"))
         # The auto-download names files "<clusterid>__<stream>" (and the zip
         # endpoint preserves that), so a re-uploaded download zip arrives
         # prefixed. Gate on the stream name after stripping that prefix --
         # matching what fetch_databricks_logs() now keys off.
-        base = name.split("__", 1)[1] if "__" in name else name
-        if not name or not base.startswith(_DBX_FILENAME_PREFIXES):
+        stream_name = upload_name.split("__", 1)[1] if "__" in upload_name else upload_name
+        if not upload_name or not stream_name.startswith(_DBX_FILENAME_PREFIXES):
             continue
         try:
-            raw = base64.b64decode(f.get("data") or "", validate=False)
-        except Exception:
+            decoded = base64.b64decode(text_field(upload, "data"), validate=False)
+        except ValueError:
             continue
-        with open(os.path.join(tmpdir, name), "wb") as out:
-            out.write(raw)
+        with open(os.path.join(tmpdir, upload_name), "wb") as upload_file:
+            upload_file.write(decoded)
         written += 1
 
     if written == 0:
-        import shutil
         shutil.rmtree(tmpdir, ignore_errors=True)
         return None
     return tmpdir
@@ -2842,73 +2888,134 @@ _DBX_MAX_FILE_BYTES = 60 * 1024 * 1024      # per-file cap
 _DBX_MAX_TOTAL_BYTES = 250 * 1024 * 1024    # per-run cap
 _DBX_RUN_MATCH_SLACK_MS = 20 * 60 * 1000    # "start >=20min before test end" fallback
 
-_dbx_token_cache: dict = {}   # env -> (access_token, expiry_epoch)
-_dbx_jobs_cache: dict = {}    # env -> (epoch_fetched, [ {job_id,name} ])
+_dbx_token_cache: dict[str, tuple[str, float]] = {}
+_dbx_jobs_cache: dict[str, tuple[float, list[dict[str, str]]]] = {}
+DBX_TOKEN_EXPIRY_MARGIN_SEC = 60
+DBX_TOKEN_DEFAULT_TTL_SEC = 3600
+DBX_CLI_TIMEOUT_SEC = 60
+DBX_JOBS_CACHE_TTL_SEC = 60
+DBX_JOBS_PAGE_LIMIT = 100
+DBX_DOWNLOAD_LIST_WORKERS = 12
+DBX_DOWNLOAD_WORKERS = 8
+DBFS_CHUNK_BYTES = 1024 * 1024
+MS_PER_SECOND = 1000
 
 
-def _dbx_env_ok(env: str) -> str | None:
-    env = (env or "").strip().lower()
-    return env if env in DATABRICKS_PROFILES else None
+class _LogDestination(Protocol):
+    destination: str | None
+
+
+class _ClusterLogConf(Protocol):
+    dbfs: _LogDestination | None
+    volumes: _LogDestination | None
+
+
+class _NewCluster(Protocol):
+    cluster_log_conf: _ClusterLogConf | None
+
+
+class _RunTask(Protocol):
+    new_cluster: _NewCluster | None
+    job_cluster_key: str | None
+
+
+@dataclass(frozen=True)
+class DbxRun:
+    run_id: int
+    start_ms: int | None
+    end_ms: int | None
+    life: str | None
+    result: str | None
+
+
+@dataclass(frozen=True)
+class DbxRunPick:
+    run_id: int | None
+    reason: str
+    overlap: bool
+
+
+@dataclass(frozen=True)
+class _WindowRun:
+    run_id: int
+    start_ms: int
+    end_ms: int | None
+    overlap_start: int
+    overlap_end: int
+    life: str | None
+    result: str | None
+
+
+@dataclass(frozen=True)
+class DbxDownload:
+    directory: str | None
+    files: list[JsonValue]
+    clusters: list[str]
+    total_bytes: int
+    dropped: int
+    run_id: int
+
+
+def _dbx_env_ok(env: str | None) -> str | None:
+    normalized = (env or "").strip().lower()
+    return normalized if normalized in DATABRICKS_PROFILES else None
 
 
 def _dbx_token(env: str) -> str:
     """Return a fresh OAuth access token for the env's profile, shelling the CLI.
     Cached in-memory until ~1 min before expiry."""
-    import time
     cached = _dbx_token_cache.get(env)
-    if cached and cached[1] - 60 > time.time():
+    if cached and cached[1] - DBX_TOKEN_EXPIRY_MARGIN_SEC > time.time():
         return cached[0]
-    import subprocess
     profile = DATABRICKS_PROFILES[env]
     proc = subprocess.run(
         [DATABRICKS_CLI, "auth", "token", "-p", profile],
-        capture_output=True, text=True, timeout=60,
+        capture_output=True, text=True, timeout=DBX_CLI_TIMEOUT_SEC, check=False,
         env={"HOME": os.path.expanduser("~"), "PATH": os.path.dirname(DATABRICKS_CLI) + ":/usr/bin:/bin"},
     )
     if proc.returncode != 0:
         raise RuntimeError(f"databricks auth token failed for {profile}: {proc.stderr.strip() or proc.stdout.strip()}")
-    data = json.loads(proc.stdout)
-    tok = data["access_token"]
-    # expiry is RFC3339; parse to epoch, fall back to expires_in
-    exp = time.time() + int(data.get("expires_in") or 3600)
-    try:
-        exp = datetime.fromisoformat(data["expiry"]).timestamp()
-    except Exception:
-        pass
-    _dbx_token_cache[env] = (tok, exp)
-    return tok
+    loaded_payload = json.loads(proc.stdout)
+    token_payload: JsonObject = loaded_payload if isinstance(loaded_payload, dict) else {}
+    access_token = text_field(token_payload, "access_token")
+    expires_at = time.time() + (int_field(token_payload, "expires_in") or DBX_TOKEN_DEFAULT_TTL_SEC)
+    with contextlib.suppress(ValueError, TypeError):
+        expires_at = datetime.fromisoformat(text_field(token_payload, "expiry")).timestamp()
+    _dbx_token_cache[env] = (access_token, expires_at)
+    return access_token
 
 
-def dbx_client(env: str):
+def dbx_client(env: str) -> WorkspaceClient:
     """A databricks-sdk WorkspaceClient for the env, authed with a fresh token."""
-    from databricks.sdk import WorkspaceClient
+    if WorkspaceClient is None:
+        message = "databricks-sdk is not installed"
+        raise ImportError(message)
     return WorkspaceClient(host=DATABRICKS_HOSTS[env], token=_dbx_token(env))
 
 
-def _dbx_check_auth(env: str) -> dict:
+def _dbx_check_auth(env: str) -> JsonObject:
     """Return {authorized, user, error} for the env's profile."""
     try:
         current_user = dbx_client(env).current_user.me()
         return {"authorized": True, "user": getattr(current_user, "user_name", None), "error": None}
-    except Exception as exc:
+    except DBX_ERRORS as exc:
         return {"authorized": False, "user": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
-def dbx_list_jobs(env: str, name_query: str = "") -> list:
+def dbx_list_jobs(env: str, name_query: str = "") -> list[dict[str, str]]:
     """List the workspace's jobs as [{job_id, name}], newest-name-sorted, cached 60s.
     Optional case-insensitive substring filter on the name."""
-    import time
     now = time.time()
     cached = _dbx_jobs_cache.get(env)
-    if not cached or now - cached[0] > 60:
+    if not cached or now - cached[0] > DBX_JOBS_CACHE_TTL_SEC:
         client = dbx_client(env)
-        jobs = []
-        for job_entry in client.jobs.list(limit=100):
+        jobs: list[dict[str, str]] = []
+        for job_entry in client.jobs.list(limit=DBX_JOBS_PAGE_LIMIT):
             job_name = (job_entry.settings.name if job_entry.settings else None) or str(job_entry.job_id)
             jobs.append({"job_id": str(job_entry.job_id), "name": job_name})
-        jobs.sort(key=lambda x: x["name"].lower())
-        _dbx_jobs_cache[env] = (now, jobs)
-        cached = _dbx_jobs_cache[env]
+        jobs.sort(key=lambda job: job["name"].lower())
+        cached = (now, jobs)
+        _dbx_jobs_cache[env] = cached
     job_list = cached[1]
     if name_query:
         lowered_query = name_query.lower()
@@ -2920,58 +3027,57 @@ _DBX_WINDOW_LOOKBACK_MS = 12 * 60 * 60 * 1000   # how far before the window to s
 _DBX_WINDOW_SCAN_CAP = 800                       # max runs to scan across the workspace
 
 
-def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, q: str = "") -> list:
+def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, query: str = "") -> list[JsonObject]:
     """Jobs whose run overlaps the test window [start_ms, end_ms] AND finishes at
     least 20 min after the test STARTED (run_start <= end AND run_end >=
     start + 20min; a still-running run counts -- its effective end is 'now'). One
     entry per job (the largest-overlap run), each carrying the intersection
     [overlap_start, overlap_end] with the test window. Uses the cross-job runs/list
     with a time filter, scanning back _DBX_WINDOW_LOOKBACK_MS for long runs."""
-    import itertools
-    now_ms = int(datetime.now().timestamp() * 1000)
+    now_ms = int(datetime.now().timestamp() * MS_PER_SECOND)
     min_end_ms = start_ms + _DBX_RUN_MATCH_SLACK_MS   # run must finish >=20min after test start
     client = dbx_client(env)
-    gen = client.jobs.list_runs(start_time_from=max(0, start_ms - _DBX_WINDOW_LOOKBACK_MS),
-                           start_time_to=end_ms, expand_tasks=False)
-    best = {}  # job_id -> (overlap_ms, run_dict)
-    for r in itertools.islice(gen, _DBX_WINDOW_SCAN_CAP):
-        rs = r.start_time or 0
-        re_eff = r.end_time or now_ms  # still-running -> effective end is now
-        if rs <= end_ms and re_eff >= min_end_ms:
-            ov_start = max(rs, start_ms)
-            ov_end = min(re_eff, end_ms)
-            ov = ov_end - ov_start
-            cur = best.get(r.job_id)
-            if cur is None or ov > cur[0]:
-                best[r.job_id] = (ov, {
-                    "run_id": r.run_id, "start_ms": rs, "end_ms": (r.end_time or None),
-                    "ov_start": ov_start, "ov_end": ov_end,
-                    "life": (r.state.life_cycle_state.value if r.state and r.state.life_cycle_state else None),
-                    "result": (r.state.result_state.value if r.state and r.state.result_state else None),
-                })
-    namecache = {job["job_id"]: job["name"] for job in dbx_list_jobs(env)}
-    out = []
-    for jid, (ov, run) in best.items():
-        job_name = namecache.get(str(jid))
+    listed_runs = client.jobs.list_runs(start_time_from=max(0, start_ms - _DBX_WINDOW_LOOKBACK_MS),
+                                        start_time_to=end_ms, expand_tasks=False)
+    best: dict[int, tuple[int, _WindowRun]] = {}
+    for sdk_run in itertools.islice(listed_runs, _DBX_WINDOW_SCAN_CAP):
+        run_start = sdk_run.start_time or 0
+        effective_end = sdk_run.end_time or now_ms
+        if run_start <= end_ms and effective_end >= min_end_ms:
+            overlap_start = max(run_start, start_ms)
+            overlap_end = min(effective_end, end_ms)
+            overlap = overlap_end - overlap_start
+            current = best.get(sdk_run.job_id)
+            if current is None or overlap > current[0]:
+                best[sdk_run.job_id] = (overlap, _WindowRun(
+                    run_id=sdk_run.run_id, start_ms=run_start, end_ms=sdk_run.end_time or None,
+                    overlap_start=overlap_start, overlap_end=overlap_end,
+                    life=(sdk_run.state.life_cycle_state.value if sdk_run.state and sdk_run.state.life_cycle_state else None),
+                    result=(sdk_run.state.result_state.value if sdk_run.state and sdk_run.state.result_state else None),
+                ))
+    known_names = {job["job_id"]: job["name"] for job in dbx_list_jobs(env)}
+    matches: list[JsonObject] = []
+    for job_id, (_overlap, window_run) in best.items():
+        job_name = known_names.get(str(job_id))
         if not job_name:
             try:
-                job_name = (client.jobs.get(job_id=jid).settings.name) or str(jid)
-            except Exception:
-                job_name = str(jid)
-        out.append({
-            "job_id": str(jid), "name": job_name, "run_id": str(run["run_id"]),
-            "run_start": epoch_ms_to_iso(run["start_ms"]),
-            "run_end": epoch_ms_to_iso(run["end_ms"]),
-            "overlap_start": epoch_ms_to_iso(run["ov_start"]),
-            "overlap_end": epoch_ms_to_iso(run["ov_end"]),
-            "overlap_sec": max(0, (run["ov_end"] - run["ov_start"]) // 1000),
-            "result": run["result"] or run["life"],
+                job_name = client.jobs.get(job_id=job_id).settings.name or str(job_id)
+            except DBX_ERRORS:
+                job_name = str(job_id)
+        matches.append({
+            "job_id": str(job_id), "name": job_name, "run_id": str(window_run.run_id),
+            "run_start": epoch_ms_to_iso(window_run.start_ms),
+            "run_end": epoch_ms_to_iso(window_run.end_ms),
+            "overlap_start": epoch_ms_to_iso(window_run.overlap_start),
+            "overlap_end": epoch_ms_to_iso(window_run.overlap_end),
+            "overlap_sec": max(0, (window_run.overlap_end - window_run.overlap_start) // MS_PER_SECOND),
+            "result": window_run.result or window_run.life,
         })
-    if q:
-        ql = q.lower()
-        out = [j for j in out if ql in j["name"].lower()]
-    out.sort(key=lambda x: x["name"].lower())
-    return out
+    if query:
+        lowered_query = query.lower()
+        matches = [match for match in matches if lowered_query in text_field(match, "name").lower()]
+    matches.sort(key=lambda match: text_field(match, "name").lower())
+    return matches
 
 
 def _iso_to_epoch_ms(iso: str | None) -> int | None:
@@ -2979,11 +3085,11 @@ def _iso_to_epoch_ms(iso: str | None) -> int | None:
         return None
     try:
         # Python <3.11 fromisoformat rejects a trailing 'Z'; normalize it.
-        s = iso.strip()
-        if s.endswith("Z"):
-            s = s[:-1] + "+00:00"
-        return int(datetime.fromisoformat(s).timestamp() * 1000)
-    except Exception:
+        normalized = iso.strip()
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1] + "+00:00"
+        return int(datetime.fromisoformat(normalized).timestamp() * MS_PER_SECOND)
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -2992,66 +3098,65 @@ def epoch_ms_to_iso(epoch_ms: int | None) -> str | None:
     if not epoch_ms:
         return None
     try:
-        return datetime.utcfromtimestamp(epoch_ms / 1000).replace(microsecond=0).isoformat() + "Z"
-    except Exception:
+        return datetime.utcfromtimestamp(epoch_ms / MS_PER_SECOND).replace(microsecond=0).isoformat() + "Z"
+    except (ValueError, OverflowError, OSError):
         return None
 
 
-def _dbx_recent_runs(env: str, job_id: int, limit: int = 25) -> list:
-    """Normalized recent runs for a job: [{run_id, start_ms, end_ms, life, result}]."""
+def _dbx_recent_runs(env: str, job_id: int, limit: int = 25) -> list[DbxRun]:
+    """Normalized recent runs for a job."""
     client = dbx_client(env)
-    out = []
-    for run_entry in client.jobs.list_runs(job_id=job_id, limit=limit, expand_tasks=False):
-        out.append({
-            "run_id": run_entry.run_id,
-            "start_ms": run_entry.start_time or None,
-            "end_ms": run_entry.end_time or None,
-            "life": (run_entry.state.life_cycle_state.value if run_entry.state and run_entry.state.life_cycle_state else None),
-            "result": (run_entry.state.result_state.value if run_entry.state and run_entry.state.result_state else None),
-        })
-    return out
+    return [
+        DbxRun(
+            run_id=run_entry.run_id,
+            start_ms=run_entry.start_time or None,
+            end_ms=run_entry.end_time or None,
+            life=(run_entry.state.life_cycle_state.value if run_entry.state and run_entry.state.life_cycle_state else None),
+            result=(run_entry.state.result_state.value if run_entry.state and run_entry.state.result_state else None),
+        )
+        for run_entry in client.jobs.list_runs(job_id=job_id, limit=limit, expand_tasks=False)
+    ]
 
 
-def _dbx_pick_run(runs: list, test_start_ms: int | None, test_end_ms: int | None) -> dict:
+def _dbx_pick_run(runs: list[DbxRun], test_start_ms: int | None, test_end_ms: int | None) -> DbxRunPick:
     """Choose the run that overlaps the test window AND finishes at least 20 min
     after the test STARTED (run_start <= end AND run_end >= start + 20min; a
     still-running run counts), picking the largest overlap. Returns {run_id,
     reason, overlap}. No match (rather than a far-off run) when nothing qualifies."""
     if not runs or test_end_ms is None:
-        return {"run_id": None, "reason": "no test window or no runs", "overlap": False}
-    ts = test_start_ms if test_start_ms is not None else (test_end_ms - _DBX_RUN_MATCH_SLACK_MS)
-    now_ms = int(datetime.now().timestamp() * 1000)
-    min_end_ms = ts + _DBX_RUN_MATCH_SLACK_MS
-    best, best_overlap = None, None
-    for r in runs:
-        rs = r.get("start_ms")
-        if rs is None:
+        return DbxRunPick(run_id=None, reason="no test window or no runs", overlap=False)
+    window_start = test_start_ms if test_start_ms is not None else (test_end_ms - _DBX_RUN_MATCH_SLACK_MS)
+    now_ms = int(datetime.now().timestamp() * MS_PER_SECOND)
+    min_end_ms = window_start + _DBX_RUN_MATCH_SLACK_MS
+    best: DbxRun | None = None
+    best_overlap = 0
+    for candidate in runs:
+        run_start = candidate.start_ms
+        if run_start is None:
             continue
-        re_eff = r.get("end_ms") or now_ms  # still-running -> effective end is now
-        if rs <= test_end_ms and re_eff >= min_end_ms:
-            ov = min(re_eff, test_end_ms) - max(rs, ts)
-            if best is None or ov > best_overlap:
-                best, best_overlap = r, ov
+        effective_end = candidate.end_ms or now_ms
+        if run_start <= test_end_ms and effective_end >= min_end_ms:
+            overlap = min(effective_end, test_end_ms) - max(run_start, window_start)
+            if best is None or overlap > best_overlap:
+                best, best_overlap = candidate, overlap
     if best is not None:
-        return {"run_id": best["run_id"], "reason": "overlaps window, ran 20min+ past test start", "overlap": True}
-    return {"run_id": None, "reason": "no run ran until 20min after the test started", "overlap": False}
+        return DbxRunPick(run_id=best.run_id, reason="overlaps window, ran 20min+ past test start", overlap=True)
+    return DbxRunPick(run_id=None, reason="no run ran until 20min after the test started", overlap=False)
 
 
-def _dbfs_read_file(w, path: str, max_bytes: int) -> bytes:
+def _dbfs_read_file(client: WorkspaceClient, path: str, max_bytes: int) -> bytes:
     """Read a DBFS file fully via chunked dbfs.read (base64). Caps at max_bytes."""
-    import base64
-    CHUNK = 1024 * 1024
-    buf = bytearray()
+    content = bytearray()
     offset = 0
-    while len(buf) < max_bytes:
-        resp = w.dbfs.read(path, offset=offset, length=CHUNK)
-        n = resp.bytes_read or 0
-        if resp.data:
-            buf += base64.b64decode(resp.data)
-        if not n or n < CHUNK:
+    while len(content) < max_bytes:
+        response = client.dbfs.read(path, offset=offset, length=DBFS_CHUNK_BYTES)
+        bytes_read = response.bytes_read or 0
+        if response.data:
+            content += base64.b64decode(response.data)
+        if not bytes_read or bytes_read < DBFS_CHUNK_BYTES:
             break
-        offset += n
-    return bytes(buf[:max_bytes])
+        offset += bytes_read
+    return bytes(content[:max_bytes])
 
 
 # Default DBFS bases to probe for delivered driver logs when a run/cluster no
@@ -3060,7 +3165,7 @@ def _dbfs_read_file(w, path: str, max_bytes: int) -> bytes:
 _DBX_DEFAULT_LOG_BASES = ("dbfs:/cluster-logs",)
 
 
-def _dbx_log_dest(conf) -> str | None:
+def _dbx_log_dest(conf: _ClusterLogConf | None) -> str | None:
     """Extract a DBFS/Volumes destination from a cluster_log_conf, or None."""
     if not conf:
         return None
@@ -3071,7 +3176,22 @@ def _dbx_log_dest(conf) -> str | None:
     return None
 
 
-def dbx_run_targets(client, run_id: int) -> list:
+def _task_log_dest(client: WorkspaceClient, run_task: _RunTask, cluster_id: str,
+                   job_cluster_dest: dict[str, str]) -> str | None:
+    destination = None
+    if run_task.new_cluster:
+        destination = _dbx_log_dest(run_task.new_cluster.cluster_log_conf)
+    if not destination and run_task.job_cluster_key:
+        destination = job_cluster_dest.get(run_task.job_cluster_key)
+    if not destination:
+        try:
+            destination = _dbx_log_dest(client.clusters.get(cluster_id=cluster_id).cluster_log_conf)
+        except DBX_ERRORS:
+            destination = None
+    return destination
+
+
+def dbx_run_targets(client: WorkspaceClient, run_id: int) -> list[tuple[str, str]]:
     """Distinct (cluster_id, driver_dir) pairs for a run's task-clusters whose
     driver logs are retrievable from DBFS/Volumes.
 
@@ -3085,91 +3205,77 @@ def dbx_run_targets(client, run_id: int) -> list:
     anywhere."""
     run_detail = client.jobs.get_run(run_id=run_id)
 
-    # Log destinations declared by the run's job_clusters (by key).
-    jc_dest = {}
+    job_cluster_dest: dict[str, str] = {}
     for job_cluster in (run_detail.job_clusters or []):
         if job_cluster.new_cluster:
             log_destination = _dbx_log_dest(job_cluster.new_cluster.cluster_log_conf)
             if log_destination:
-                jc_dest[job_cluster.job_cluster_key] = log_destination
-    bases = set(_DBX_DEFAULT_LOG_BASES) | set(jc_dest.values())
+                job_cluster_dest[job_cluster.job_cluster_key] = log_destination
+    bases = set(_DBX_DEFAULT_LOG_BASES) | set(job_cluster_dest.values())
 
-    seen, targets = set(), []
+    seen_clusters: set[str] = set()
+    targets: list[tuple[str, str]] = []
     for run_task in (run_detail.tasks or []):
         cluster_instance = run_task.cluster_instance
-        cid = cluster_instance.cluster_id if cluster_instance else None
-        if not cid or cid in seen:
+        cluster_id = cluster_instance.cluster_id if cluster_instance else None
+        if not cluster_id or cluster_id in seen_clusters:
             continue
-        seen.add(cid)
+        seen_clusters.add(cluster_id)
 
-        # 1) the run's own spec (task new_cluster, then its job_cluster)
-        dest = None
-        if run_task.new_cluster:
-            dest = _dbx_log_dest(run_task.new_cluster.cluster_log_conf)
-        if not dest and run_task.job_cluster_key:
-            dest = jc_dest.get(run_task.job_cluster_key)
-        # 2) the live cluster record (works for all-purpose / recent clusters)
-        if not dest:
-            try:
-                dest = _dbx_log_dest(client.clusters.get(cluster_id=cid).cluster_log_conf)
-            except Exception:
-                dest = None
-
-        if dest:
-            bases.add(dest)
-            targets.append((cid, dest.rstrip("/") + f"/{cid}/driver"))
+        destination = _task_log_dest(client, run_task, cluster_id, job_cluster_dest)
+        if destination:
+            bases.add(destination)
+            targets.append((cluster_id, destination.rstrip("/") + f"/{cluster_id}/driver"))
             continue
 
-        # 3) last resort: probe known bases for actually-delivered logs.
-        for b in bases:
-            ddir = b.rstrip("/") + f"/{cid}/driver"
+        for base in bases:
+            driver_dir = base.rstrip("/") + f"/{cluster_id}/driver"
             try:
-                if any(not dbfs_entry.is_dir for dbfs_entry in client.dbfs.list(ddir)):
-                    targets.append((cid, ddir))
+                if any(not dbfs_entry.is_dir for dbfs_entry in client.dbfs.list(driver_dir)):
+                    targets.append((cluster_id, driver_dir))
                     break
-            except Exception:
+            except DBX_ERRORS:
                 continue
     return targets
 
 
-def dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
+def _list_driver_files(client: WorkspaceClient, target: tuple[str, str]) -> list[tuple[str, str, int]]:
+    cluster_id, driver_dir = target
+    try:
+        return [(cluster_id, dbfs_entry.path, int(dbfs_entry.file_size or 0))
+                for dbfs_entry in client.dbfs.list(driver_dir)
+                if not dbfs_entry.is_dir and os.path.basename(dbfs_entry.path).startswith(_DBX_LOG_PREFIXES)]
+    except DBX_ERRORS:
+        return []
+
+
+def dbx_download_run_logs(env: str, run_id: int,
+                          progress: Callable[[JsonObject], object] | None = None) -> DbxDownload:
     """Download a job run's driver logs (log4j/stdout/stderr/stacktrace) into a
     fresh tempdir, in parallel, capped at _DBX_MAX_TOTAL_BYTES. Walks the run's
     tasks -> clusters -> cluster_log_conf (DBFS/Volumes) -> <dest>/<cluster_id>/
     driver/. ``progress`` is an optional callback(dict) invoked as files complete.
     Returns {dir, files, clusters, total_bytes, dropped, run_id}; dir is None if
     nothing was found. Caller owns the tempdir (rmtree)."""
-    import os as _os
-    import tempfile
-    import threading
-    from concurrent.futures import ThreadPoolExecutor
 
     client = dbx_client(env)
     targets = dbx_run_targets(client, run_id)
     multi = len(targets) > 1
 
-    # 1) Enumerate candidate files (parallel list across clusters) with sizes.
-    def _list_one(t):
-        cid, ddir = t
-        try:
-            return [(cid, dbfs_entry.path, int(dbfs_entry.file_size or 0))
-                    for dbfs_entry in client.dbfs.list(ddir)
-                    if not dbfs_entry.is_dir and _os.path.basename(dbfs_entry.path).startswith(_DBX_LOG_PREFIXES)]
-        except Exception:
-            return []
-    candidates = []
-    with ThreadPoolExecutor(max_workers=12) as ex:
-        for lst in ex.map(_list_one, targets):
-            candidates.extend(lst)
+    candidates: list[tuple[str, str, int]] = []
+    with ThreadPoolExecutor(max_workers=DBX_DOWNLOAD_LIST_WORKERS) as executor:
+        for listed in executor.map(lambda target: _list_driver_files(client, target), targets):
+            candidates.extend(listed)
 
-    # 2) Deterministic size cap: keep files (capped per-file) until total budget.
-    planned, planned_bytes, dropped = [], 0, 0
-    for cid, path, size in candidates:
+    planned: list[tuple[str, str, int]] = []
+    planned_bytes = 0
+    dropped = 0
+    for cluster_id, path, size in candidates:
         take = min(size, _DBX_MAX_FILE_BYTES)
         if planned_bytes + take > _DBX_MAX_TOTAL_BYTES:
             dropped += 1
             continue
-        planned.append((cid, path, take))
+        planned.append((cluster_id, path, take))
         planned_bytes += take
 
     total_files = len(planned)
@@ -3179,57 +3285,51 @@ def dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
 
     tmpdir = tempfile.mkdtemp(prefix="dokimos_dbxrun_")
     lock = threading.Lock()
-    state = {"done": 0, "bytes": 0, "files": []}
+    saved_files: list[JsonValue] = []
+    counters = {"done": 0, "bytes": 0}
 
-    def _dl(job):
-        cid, path, cap = job
-        base = _os.path.basename(path)
-        out_name = f"{cid}__{base}" if multi else base
+    def _download_one(job: tuple[str, str, int]) -> None:
+        cluster_id, path, cap = job
+        base_name = os.path.basename(path)
+        saved_name = f"{cluster_id}__{base_name}" if multi else base_name
         try:
-            raw_bytes = _dbfs_read_file(client, path, cap)
-        except Exception:
-            raw_bytes = None
+            content: bytes | None = _dbfs_read_file(client, path, cap)
+        except DBX_ERRORS:
+            content = None
         with lock:
-            state["done"] += 1
-            if raw_bytes is not None:
-                with open(_os.path.join(tmpdir, out_name), "wb") as fp:
-                    fp.write(raw_bytes)
-                state["bytes"] += len(raw_bytes)
-                state["files"].append({"name": out_name, "size": len(raw_bytes), "cluster_id": cid})
+            counters["done"] += 1
+            if content is not None:
+                with open(os.path.join(tmpdir, saved_name), "wb") as saved_file:
+                    saved_file.write(content)
+                counters["bytes"] += len(content)
+                saved_files.append({"name": saved_name, "size": len(content), "cluster_id": cluster_id})
             if progress:
                 progress({"phase": "downloading", "files_total": total_files,
-                          "files_done": state["done"], "bytes": state["bytes"],
+                          "files_done": counters["done"], "bytes": counters["bytes"],
                           "clusters_total": len(targets), "dropped": dropped})
 
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        list(ex.map(_dl, planned))
+    with ThreadPoolExecutor(max_workers=DBX_DOWNLOAD_WORKERS) as executor:
+        list(executor.map(_download_one, planned))
 
-    if not state["files"]:
-        import shutil
+    cluster_ids = [cluster_id for cluster_id, _ in targets]
+    if not saved_files:
         shutil.rmtree(tmpdir, ignore_errors=True)
-        return {"dir": None, "files": [], "clusters": [c for c, _ in targets],
-                "total_bytes": 0, "dropped": dropped, "run_id": run_id}
-    return {"dir": tmpdir, "files": state["files"], "clusters": [c for c, _ in targets],
-            "total_bytes": state["bytes"], "dropped": dropped, "run_id": run_id}
+        return DbxDownload(None, [], cluster_ids, 0, dropped, run_id)
+    return DbxDownload(tmpdir, saved_files, cluster_ids, counters["bytes"], dropped, run_id)
 
 
 # In-memory async download registry: token -> job record. Mirrors the report
 # password model -- ephemeral, lost on restart (the tempdir is too).
-_dbx_downloads: dict = {}
-_dbx_downloads_lock = None  # set lazily to a threading.Lock
+_dbx_downloads: dict[str, JsonObject] = {}
+_DBX_DOWNLOADS_LOCK = threading.Lock()
 
 
-def _dbx_dl_lock():
-    global _dbx_downloads_lock
-    if _dbx_downloads_lock is None:
-        import threading
-        _dbx_downloads_lock = threading.Lock()
-    return _dbx_downloads_lock
+def _dbx_dl_lock() -> threading.Lock:
+    return _DBX_DOWNLOADS_LOCK
 
 
 def _start_dbx_download(env: str, run_id: int, group_id: str | None = None) -> str:
     """Kick off an async driver-log download; returns a token to poll."""
-    import threading
     token = "dl_" + secrets.token_urlsafe(8)
     with _dbx_dl_lock():
         _dbx_downloads[token] = {
@@ -3247,26 +3347,29 @@ def _run_dbx_download(token: str) -> None:
     rec = _dbx_downloads.get(token)
     if not rec:
         return
-    try:
-        def _prog(p):
-            with _dbx_dl_lock():
-                rec["progress"] = p
-        download = dbx_download_run_logs(rec["env"], rec["run_id"], progress=_prog)
+
+    def _record_progress(progress_state: JsonObject) -> None:
         with _dbx_dl_lock():
-            rec.update({"dir": download["dir"], "files": download["files"],
-                        "total_bytes": download["total_bytes"], "clusters": download["clusters"],
-                        "dropped": download.get("dropped", 0),
-                        "status": "done" if download["dir"] else "empty"})
-        # Attach to a group's report inputs so the existing generate flow uses them.
-        if rec.get("group_id") and download["dir"]:
+            rec["progress"] = progress_state
+
+    try:
+        download = dbx_download_run_logs(text_field(rec, "env"), int_field(rec, "run_id"),
+                                         progress=_record_progress)
+        with _dbx_dl_lock():
+            rec.update({"dir": download.directory, "files": download.files,
+                        "total_bytes": download.total_bytes, "clusters": list(download.clusters),
+                        "dropped": download.dropped,
+                        "status": "done" if download.directory else "empty"})
+        group_id = text_field(rec, "group_id")
+        if group_id and download.directory:
             with _pipelines_lock():
                 groups = _load_groups()
-                g = groups.get(rec["group_id"])
-                if g is not None:
-                    g["report_dbx_dir"] = download["dir"]
-                    g["report_dbx_temp"] = True
+                group = groups.get(group_id)
+                if group is not None:
+                    group["report_dbx_dir"] = download.directory
+                    group["report_dbx_temp"] = True
                     _save_groups(groups)
-    except Exception as exc:
+    except DBX_ERRORS as exc:
         with _dbx_dl_lock():
             rec["status"] = "failed"
             rec["error"] = f"{type(exc).__name__}: {exc}"
@@ -4945,14 +5048,14 @@ _PRESET_OPTIONS_HTML = "\n".join(
     '                        <option value="{pid}"{sel}>{label}</option>'.format(
         pid=_html.escape(pid),
         sel=(" selected" if pid == DEFAULT_REGRESSION_PRESET else ""),
-        label=_html.escape(cfg["label"]),
+        label=_html.escape(preset.label),
     )
-    for pid, cfg in REGRESSION_PRESETS.items()
+    for pid, preset in REGRESSION_PRESETS.items()
 )
 PRESET_DEFAULTS_JSON = json.dumps(
-    {pid: {"env": cfg["env"], "parallel": cfg["parallel"],
-           "scenario_retry": cfg.get("scenario_retry", SCENARIO_RETRY_DEFAULT)}
-     for pid, cfg in REGRESSION_PRESETS.items()}
+    {pid: {"env": preset.env, "parallel": preset.parallel,
+           "scenario_retry": SCENARIO_RETRY_DEFAULT if preset.scenario_retry is None else preset.scenario_retry}
+     for pid, preset in REGRESSION_PRESETS.items()}
 )
 
 if REGRESSION_LIKE:
@@ -7611,7 +7714,6 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_tests_file(self) -> None:
         # Parse ?path=... from the query string.
-        from urllib.parse import parse_qs, urlsplit
         qs = parse_qs(urlsplit(self.path).query)
         rel = (qs.get("path") or [""])[0]
         abs_path = _safe_test_path(rel)
@@ -7949,7 +8051,6 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
     # Databricks job-run log auto-download
     # ------------------------------------------------------------------ #
     def _dbx_query_env(self):
-        from urllib.parse import parse_qs, urlparse
         qs = parse_qs(urlparse(self.path).query)
         return _dbx_env_ok((qs.get("env") or [""])[0]), qs
 
@@ -8060,8 +8161,6 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         if not rec or not dl_dir or not os.path.isdir(dl_dir):
             self._send(404, "text/plain; charset=utf-8", b"Not found")
             return
-        import io
-        import zipfile
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for fname in sorted(os.listdir(dl_dir)):
@@ -8124,7 +8223,6 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(409, {"error": "pipeline is not running"})
             return
         _cancel_requested.add(pid)   # read by the runner's terminal path
-        import subprocess
         container = f"dokimos-{pid}"
         try:
             subprocess.run(_docker_run_argv("kill", container),
@@ -8185,7 +8283,6 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, entry)
         finally:
             if dbx_dir:
-                import shutil
                 shutil.rmtree(dbx_dir, ignore_errors=True)
 
 
