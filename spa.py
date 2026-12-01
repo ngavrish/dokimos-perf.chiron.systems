@@ -36,6 +36,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import grp
+import html as _html
 import http.server
 import io
 import itertools
@@ -67,11 +68,13 @@ from zoneinfo import ZoneInfo
 from json_records import (
     JsonObject,
     JsonValue,
+    coerce_int,
     int_field,
     list_field,
     object_field,
     object_list,
     object_map,
+    parse_int,
     string_list,
     text_field,
 )
@@ -2895,6 +2898,7 @@ DBX_TOKEN_DEFAULT_TTL_SEC = 3600
 DBX_CLI_TIMEOUT_SEC = 60
 DBX_JOBS_CACHE_TTL_SEC = 60
 DBX_JOBS_PAGE_LIMIT = 100
+DBX_RECENT_RUNS_LIMIT = 25
 DBX_DOWNLOAD_LIST_WORKERS = 12
 DBX_DOWNLOAD_WORKERS = 8
 DBFS_CHUNK_BYTES = 1024 * 1024
@@ -5039,8 +5043,6 @@ else:
     TAB_BUTTONS = '<button class="tab-btn active" data-tab="pipelines" onclick="showTab(\'pipelines\')">Pipelines</button>'
     NEW_ACTIVE, PIPE_ACTIVE = "", " active"
 
-import html as _html
-
 # Preset <option>s + their env/parallel defaults are generated from the active
 # surface's preset set (regression -> the 4 suites; data_validation -> the two
 # full-catalog validators) so both surfaces stay in lockstep with the backend.
@@ -5088,7 +5090,7 @@ else:
     PRESET_DEFAULTS_JSON = "{}"
     RUN_CONFIG_HINT = "Enqueue a performance pipeline and watch it below."
 
-SPA_HTML = f"""<!DOCTYPE html>
+_SPA_HTML_HEAD = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -5285,6 +5287,8 @@ SPA_HTML = f"""<!DOCTYPE html>
             <div class="reports-layout" id="reportsLayout">
                 <aside class="reports-sidebar" id="reportsSidebar">
                     <div class="sidebar-head">
+"""
+_SPA_HTML_MIDDLE = f"""\
                         <div class="sidebar-title">Sprints</div>
                         <button class="sidebar-toggle" type="button"
                                 id="sidebarToggle"
@@ -6495,24 +6499,26 @@ SPA_HTML = f"""<!DOCTYPE html>
                 const target = '/pipelines/' + id;
                 if (window.location.pathname !== BP + target) {{
                     history.pushState({{tab: 'pipelines', pid: id}}, '', BP + target);
-                }}
-            }}
-        }}
+"""
+_SPA_HTML_TAIL = """\
+                }
+            }
+        }
 
-        async function _refreshLogs() {{
+        async function _refreshLogs() {
             if (!_selectedPipelineId) return;
-            try {{
+            try {
                 const res = await fetch('/api/pipelines/' + encodeURIComponent(_selectedPipelineId) + '/logs');
                 const data = await res.json();
                 const title = document.getElementById('pipelinesViewTitle');
                 const status = document.getElementById('pipelinesViewStatus');
                 const logs = document.getElementById('pipelinesViewLogs');
-                if (!res.ok) {{
+                if (!res.ok) {
                     if (logs) logs.textContent = data.error || ('HTTP ' + res.status);
                     return;
-                }}
+                }
                 if (title) title.textContent = data.name ? (data.name + '  (' + data.id + ')') : data.id;
-                if (status) {{
+                if (status) {
                     const cls = 'status-pill status-' + (data.status || '');
                     const rp = data.rp_url
                         ? ' &middot; <a class="rp-link" href="' + _testsEscape(data.rp_url) + '" target="_blank" rel="noopener noreferrer">Report Portal &rarr;</a>'
@@ -6521,10 +6527,10 @@ SPA_HTML = f"""<!DOCTYPE html>
                         ? '<span class="live-dot" title="running"></span>'
                         : '';
                     status.innerHTML = live + '<span class="' + cls + '">' + (data.status || '') + '</span>' + rp;
-                }}
+                }
                 // Render the config strip above the log body.
                 const cfg = document.getElementById('pipelinesViewConfig');
-                if (cfg) {{
+                if (cfg) {
                     const rows = [
                         ['name',         data.name],
                         ['id',           data.id],
@@ -6548,37 +6554,37 @@ SPA_HTML = f"""<!DOCTYPE html>
                         ['finished',     data.finished_at || ''],
                     ];
                     cfg.innerHTML = '<div class="pipelines-view-config-grid">'
-                        + rows.map(function(r) {{
+                        + rows.map(function(r) {
                             const v = (r[1] == null || r[1] === '')
                                 ? '<span class="empty">&mdash;</span>'
                                 : ('<span class="val">' + _testsEscape(String(r[1])) + '</span>');
                             return '<strong>' + r[0] + '</strong>' + v;
-                        }}).join('')
+                        }).join('')
                         + '</div>';
                     cfg.hidden = false;
-                }}
+                }
                 // Live scenario progress + ETA, pinned above the log body.
                 const prog = document.getElementById('pipelinesViewProgress');
-                if (prog) {{
+                if (prog) {
                     const pr = data.progress;
                     const total = (pr && pr.total != null) ? pr.total
                                 : (data.scenario_count != null ? data.scenario_count : null);
                     const done  = (pr && pr.done != null) ? pr.done : 0;
                     const hasProg = (pr && pr.done != null) || data.status === 'running';
-                    if (hasProg && total) {{
+                    if (hasProg && total) {
                         const pct = (pr && pr.pct != null) ? pr.pct
                                   : Math.min(100, Math.round(done / total * 100));
                         let meta;
-                        if (data.status === 'running') {{
+                        if (data.status === 'running') {
                             const eta = (pr && pr.eta_sec != null)
                                 ? ('ETA ~' + Math.max(1, Math.round(pr.eta_sec / 60)) + ' min')
                                 : 'ETA --';
                             const rate = (pr && pr.rate_per_min != null) ? (' &middot; ' + pr.rate_per_min + '/min') : '';
                             meta = eta + rate;
-                        }} else {{
+                        } else {
                             meta = data.status + (data.est_runtime_sec != null
                                 ? (' &middot; est was ~' + Math.max(1, Math.round(data.est_runtime_sec / 60)) + ' min') : '');
-                        }}
+                        }
                         const barColor = data.status === 'running' ? '#3fb950'
                                        : (data.status === 'finished' ? '#3fb950'
                                        : (data.status === 'failed' ? '#f85149' : '#8b949e'));
@@ -6591,55 +6597,55 @@ SPA_HTML = f"""<!DOCTYPE html>
                           +   '<div style="height:100%;width:' + pct + '%;background:' + barColor + ';transition:width .6s ease"></div>'
                           + '</div>';
                         prog.hidden = false;
-                    }} else {{
+                    } else {
                         prog.hidden = true;
-                    }}
-                }}
-                if (logs) {{
+                    }
+                }
+                if (logs) {
                     const text = (data.logs || []).join('\\n');
                     const wasNearBottom = (logs.scrollHeight - logs.scrollTop - logs.clientHeight) < 60;
                     logs.textContent = text || '(no log lines yet)';
                     if (wasNearBottom) logs.scrollTop = logs.scrollHeight;
-                }}
-            }} catch (_e) {{ /* leave previous render */ }}
-        }}
+                }
+            } catch (_e) { /* leave previous render */ }
+        }
 
-        function _stopPipelinesPolling() {{
-            if (_pipelinesPollTimer) {{ clearInterval(_pipelinesPollTimer); _pipelinesPollTimer = null; }}
-            if (_logsPollTimer)      {{ clearInterval(_logsPollTimer);      _logsPollTimer = null; }}
-        }}
+        function _stopPipelinesPolling() {
+            if (_pipelinesPollTimer) { clearInterval(_pipelinesPollTimer); _pipelinesPollTimer = null; }
+            if (_logsPollTimer)      { clearInterval(_logsPollTimer);      _logsPollTimer = null; }
+        }
 
-        async function _enterPipelinesTab() {{
+        async function _enterPipelinesTab() {
             await _refreshPipelines();
             if (_selectedPipelineId) await _selectPipeline(_selectedPipelineId);
             if (_pipelinesPollTimer) clearInterval(_pipelinesPollTimer);
             _pipelinesPollTimer = setInterval(_refreshPipelines, 5000);
-        }}
+        }
 
         // ----- Tests tab: tree + code viewer -----
         // Suffix -> highlight.js language hint. Falls back to auto-detect.
-        const _TESTS_LANG_MAP = {{
+        const _TESTS_LANG_MAP = {
             'py': 'python', 'feature': 'gherkin', 'yaml': 'yaml', 'yml': 'yaml',
             'json': 'json', 'md': 'markdown', 'sh': 'bash', 'sql': 'sql',
             'js': 'javascript', 'ts': 'typescript', 'html': 'xml', 'xml': 'xml',
             'css': 'css', 'toml': 'ini', 'conf': 'ini', 'cfg': 'ini',
             'ini': 'ini', 'env': 'bash', 'rb': 'ruby', 'go': 'go', 'rs': 'rust',
-        }};
+        };
         let _testsTreeLoaded = false;
 
-        function _testsEscape(s) {{
+        function _testsEscape(s) {
             return String(s == null ? '' : s)
                 .replace(/&/g, '&amp;').replace(/</g, '&lt;')
                 .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-        }}
-        function _renderTreeNode(node) {{
-            if (node.type === 'file') {{
+        }
+        function _renderTreeNode(node) {
+            if (node.type === 'file') {
                 const safePath = _testsEscape(node.path);
                 return '<li class="tree-file" data-path="' + safePath + '" '
                      +     'onclick="_loadTestFile(this, this.getAttribute(\\'data-path\\'))">'
                      +   _testsEscape(node.name)
                      + '</li>';
-            }}
+            }
             const kids = (node.children || []).map(_renderTreeNode).join('');
             return '<li class="tree-dir">'
                  +   '<div class="tree-dir-label" onclick="this.parentNode.classList.toggle(\\'collapsed\\')">'
@@ -6647,37 +6653,37 @@ SPA_HTML = f"""<!DOCTYPE html>
                  +   '</div>'
                  +   '<ul class="tree-children">' + kids + '</ul>'
                  + '</li>';
-        }}
-        async function _loadTestsTree() {{
+        }
+        async function _loadTestsTree() {
             if (_testsTreeLoaded) return;
             const panel = document.getElementById('testsTreePanel');
             if (!panel) return;
-            try {{
+            try {
                 const res = await fetch('/api/tests/tree');
-                if (!res.ok) {{
+                if (!res.ok) {
                     // Deliberately generic: do not reveal server paths,
                     // searched candidates, or env-var hints to the browser.
                     panel.innerHTML = '<div class="tests-tree-error">Tests browser unavailable.</div>';
                     return;
-                }}
+                }
                 const data = await res.json();
                 panel.innerHTML = '<ul class="tree-root">' + _renderTreeNode(data.tree) + '</ul>';
                 _testsTreeLoaded = true;
-            }} catch (e) {{
+            } catch (e) {
                 panel.innerHTML = '<div class="tests-tree-error">' + _testsEscape(e.message || String(e)) + '</div>';
-            }}
-        }}
-        async function _loadTestFile(el, path) {{
-            document.querySelectorAll('.tests-tree .tree-file.active').forEach(function(e) {{
+            }
+        }
+        async function _loadTestFile(el, path) {
+            document.querySelectorAll('.tests-tree .tree-file.active').forEach(function(e) {
                 e.classList.remove('active');
-            }});
+            });
             if (el) el.classList.add('active');
             // Clicking a .feature file auto-fills the toolbar's Feature path
             // (only when it's empty so a manual entry isn't clobbered).
-            if (path && path.endsWith('.feature')) {{
+            if (path && path.endsWith('.feature')) {
                 const feat = document.getElementById('testsFeature');
                 if (feat && !feat.value) feat.value = path;
-            }}
+            }
             const code = document.getElementById('testsViewCode');
             const pathEl = document.getElementById('testsViewPath');
             const sizeEl = document.getElementById('testsViewSize');
@@ -6686,36 +6692,36 @@ SPA_HTML = f"""<!DOCTYPE html>
             sizeEl.textContent = 'loading…';
             code.textContent = '';
             code.className = 'hljs';
-            try {{
+            try {
                 const res = await fetch('/api/tests/file?path=' + encodeURIComponent(path));
                 const data = await res.json();
-                if (!res.ok) {{
+                if (!res.ok) {
                     code.textContent = data.error || ('HTTP ' + res.status);
                     sizeEl.textContent = data.size ? (data.size + ' bytes') : '';
                     return;
-                }}
+                }
                 sizeEl.textContent = data.size + ' bytes';
                 code.textContent = data.content;
                 const lang = _TESTS_LANG_MAP[data.suffix] || '';
                 code.className = lang ? ('hljs language-' + lang) : 'hljs';
-                if (window.hljs) {{
+                if (window.hljs) {
                     delete code.dataset.highlighted;
                     hljs.highlightElement(code);
-                }}
-            }} catch (e) {{
+                }
+            } catch (e) {
                 code.textContent = 'error: ' + (e.message || String(e));
                 sizeEl.textContent = '';
-            }}
-        }}
+            }
+        }
 
-        function renderInboxes(initial) {{
+        function renderInboxes(initial) {
             const root = document.getElementById('inboxes');
             root.innerHTML = '';
             const values = initial || [''];
-            values.forEach(function(v) {{ appendInbox(v); }});
-        }}
+            values.forEach(function(v) { appendInbox(v); });
+        }
 
-        function appendInbox(value) {{
+        function appendInbox(value) {
             const root = document.getElementById('inboxes');
             if (root.children.length >= MAX_INBOXES) return;
             const row = document.createElement('div');
@@ -6725,70 +6731,70 @@ SPA_HTML = f"""<!DOCTYPE html>
                 '<button class="inbox-btn remove" type="button" title="Remove">&minus;</button>' +
                 '<button class="inbox-btn add"    type="button" title="Add">+</button>';
             if (typeof value === 'string') row.querySelector('input').value = value;
-            row.querySelector('.add').addEventListener('click', function() {{
+            row.querySelector('.add').addEventListener('click', function() {
                 appendInbox();
                 refreshInboxButtons();
-            }});
-            row.querySelector('.remove').addEventListener('click', function() {{
+            });
+            row.querySelector('.remove').addEventListener('click', function() {
                 if (root.children.length === 1) return;
                 row.remove();
                 refreshInboxButtons();
-            }});
+            });
             root.appendChild(row);
             refreshInboxButtons();
-        }}
+        }
 
-        function refreshInboxButtons() {{
+        function refreshInboxButtons() {
             const root = document.getElementById('inboxes');
             const rows = root.querySelectorAll('.inbox');
-            rows.forEach(function(row, i) {{
+            rows.forEach(function(row, i) {
                 row.querySelector('.remove').disabled = (i === 0);
                 const isLast = (i === rows.length - 1);
                 row.querySelector('.add').style.visibility = isLast ? 'visible' : 'hidden';
                 row.querySelector('.add').disabled = (rows.length >= MAX_INBOXES);
-            }});
-        }}
+            });
+        }
 
-        function collectUrls() {{
+        function collectUrls() {
             // Each inbox may hold either a single URL or a comma-separated
             // list of URLs (matches the CLI shape). We flatten everything
             // into a single deduped array, dropping empty fragments and
             // trimming whitespace around commas.
             const urls = [];
             const seen = new Set();
-            document.querySelectorAll('#inboxes .inbox-input').forEach(function(inp) {{
+            document.querySelectorAll('#inboxes .inbox-input').forEach(function(inp) {
                 const raw = inp.value;
                 if (!raw) return;
-                raw.split(',').forEach(function(part) {{
+                raw.split(',').forEach(function(part) {
                     const u = part.trim();
-                    if (u && !seen.has(u)) {{
+                    if (u && !seen.has(u)) {
                         seen.add(u);
                         urls.push(u);
-                    }}
-                }});
-            }});
+                    }
+                });
+            });
             return urls;
-        }}
+        }
 
-        function setBusy(on, text, sub) {{
+        function setBusy(on, text, sub) {
             document.body.classList.toggle('busy', !!on);
             if (text) document.getElementById('busyText').textContent = text;
             if (sub  != null) document.getElementById('busySub').textContent = sub;
             document.getElementById('generateBtn').disabled = !!on;
-            if (!on) {{ setProgress(null); }}
-        }}
-        function setProgress(pct) {{
+            if (!on) { setProgress(null); }
+        }
+        function setProgress(pct) {
             const wrap = document.getElementById('busyProgress');
             const bar  = document.getElementById('busyProgressBar');
             if (!wrap || !bar) return;
-            if (pct == null) {{
+            if (pct == null) {
                 wrap.classList.add('hidden');
                 bar.style.width = '0%';
                 return;
-            }}
+            }
             wrap.classList.remove('hidden');
             bar.style.width = Math.max(0, Math.min(100, pct)) + '%';
-        }}
+        }
 
         // ----- Databricks log upload area -----
         // Pending files live in this array; the chip list re-renders from it
@@ -6796,21 +6802,21 @@ SPA_HTML = f"""<!DOCTYPE html>
         // Generate so editing the selection is cheap.
         const _dbxFiles = [];
         const _DBX_PREFIXES = ['log4j-', 'stdout', 'stderr'];
-        function _dbxAccept(name) {{
+        function _dbxAccept(name) {
             for (const p of _DBX_PREFIXES) if (name.indexOf(p) === 0) return true;
             return false;
-        }}
-        function _humanBytes(n) {{
+        }
+        function _humanBytes(n) {
             if (n < 1024) return n + ' B';
             if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
             return (n / 1024 / 1024).toFixed(2) + ' MB';
-        }}
-        function _dbxRender() {{
+        }
+        function _dbxRender() {
             const list = document.getElementById('dbxFileList');
             if (!list) return;
-            const accepted = _dbxFiles.filter(function(f) {{ return _dbxAccept(f.name); }});
-            const rejected = _dbxFiles.filter(function(f) {{ return !_dbxAccept(f.name); }});
-            const chips = _dbxFiles.map(function(f, idx) {{
+            const accepted = _dbxFiles.filter(function(f) { return _dbxAccept(f.name); });
+            const rejected = _dbxFiles.filter(function(f) { return !_dbxAccept(f.name); });
+            const chips = _dbxFiles.map(function(f, idx) {
                 const ok = _dbxAccept(f.name);
                 return '<span class="dbx-file-chip' + (ok ? '' : ' invalid') + '" title="'
                     + (ok ? '' : 'Filename will be ignored by the parser') + '">'
@@ -6818,291 +6824,291 @@ SPA_HTML = f"""<!DOCTYPE html>
                     +   '<span class="dbx-file-chip-size">' + _humanBytes(f.size) + '</span>'
                     +   '<button type="button" class="dbx-file-chip-remove" title="Remove" onclick="_dbxRemove(' + idx + ')">&times;</button>'
                     + '</span>';
-            }}).join('');
+            }).join('');
             let summary = '';
-            if (accepted.length) {{
-                const total = accepted.reduce(function(a, f) {{ return a + f.size; }}, 0);
+            if (accepted.length) {
+                const total = accepted.reduce(function(a, f) { return a + f.size; }, 0);
                 summary = accepted.length + ' file' + (accepted.length === 1 ? '' : 's')
                     + ' ready &middot; ' + _humanBytes(total) + ' total';
                 if (rejected.length) summary += ' &middot; ' + rejected.length + ' ignored';
-            }} else if (rejected.length) {{
+            } else if (rejected.length) {
                 summary = 'No recognized files yet';
-            }}
+            }
             list.innerHTML = chips + (summary ? '<div class="dbx-file-summary">' + summary + '</div>' : '');
-        }}
-        function _dbxAddFiles(fileList) {{
-            const seen = new Set(_dbxFiles.map(function(f) {{ return f.name + ':' + f.size; }}));
-            for (const f of fileList) {{
+        }
+        function _dbxAddFiles(fileList) {
+            const seen = new Set(_dbxFiles.map(function(f) { return f.name + ':' + f.size; }));
+            for (const f of fileList) {
                 const key = f.name + ':' + f.size;
                 if (seen.has(key)) continue;
                 seen.add(key);
                 _dbxFiles.push(f);
-            }}
+            }
             _dbxRender();
-        }}
-        function _dbxRemove(idx) {{
+        }
+        function _dbxRemove(idx) {
             if (idx < 0 || idx >= _dbxFiles.length) return;
             _dbxFiles.splice(idx, 1);
             _dbxRender();
-        }}
-        function _dbxReset() {{
+        }
+        function _dbxReset() {
             _dbxFiles.length = 0;
             const inp = document.getElementById('dbxFileInput');
             if (inp) inp.value = '';
             _dbxRender();
-        }}
-        function _escapeHtml(s) {{
+        }
+        function _escapeHtml(s) {
             return String(s == null ? '' : s)
                 .replace(/&/g, '&amp;').replace(/</g, '&lt;')
                 .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
                 .replace(/'/g, '&#39;');
-        }}
+        }
         // Reads files sequentially (not Promise.all) so we can update a real
         // progress bar in the busy overlay. For typical Databricks log sets
         // (~20 files, a few MB total) the time-to-base64 is sub-second
         // anyway, but a 100 MB upload feels much better with progress.
-        function _readDbxFilesAsBase64(onProgress, filesArr) {{
-            const accepted = (filesArr || _dbxFiles).filter(function(f) {{ return _dbxAccept(f.name); }});
+        function _readDbxFilesAsBase64(onProgress, filesArr) {
+            const accepted = (filesArr || _dbxFiles).filter(function(f) { return _dbxAccept(f.name); });
             if (!accepted.length) return Promise.resolve([]);
             const out = [];
             let i = 0;
-            function next() {{
+            function next() {
                 if (i >= accepted.length) return Promise.resolve(out);
                 const f = accepted[i];
-                return new Promise(function(resolve, reject) {{
+                return new Promise(function(resolve, reject) {
                     const reader = new FileReader();
-                    reader.onerror = function() {{ reject(new Error('read failed: ' + f.name)); }};
-                    reader.onload = function() {{
+                    reader.onerror = function() { reject(new Error('read failed: ' + f.name)); };
+                    reader.onload = function() {
                         const u = String(reader.result || '');
                         const comma = u.indexOf(',');
-                        out.push({{ name: f.name, data: comma >= 0 ? u.slice(comma + 1) : '' }});
+                        out.push({ name: f.name, data: comma >= 0 ? u.slice(comma + 1) : '' });
                         i++;
                         if (onProgress) onProgress(i, accepted.length, f.name);
                         resolve(null);
-                    }};
+                    };
                     reader.readAsDataURL(f);
-                }}).then(next);
-            }}
+                }).then(next);
+            }
             return next();
-        }}
+        }
 
         // Walk a DataTransferItem entry (file or directory) recursively and
         // return a flat array of File objects.
-        function _walkEntry(entry) {{
-            return new Promise(function(resolve) {{
+        function _walkEntry(entry) {
+            return new Promise(function(resolve) {
                 if (!entry) return resolve([]);
-                if (entry.isFile) {{
-                    entry.file(function(f) {{ resolve([f]); }}, function() {{ resolve([]); }});
-                }} else if (entry.isDirectory) {{
+                if (entry.isFile) {
+                    entry.file(function(f) { resolve([f]); }, function() { resolve([]); });
+                } else if (entry.isDirectory) {
                     const reader = entry.createReader();
                     const collected = [];
-                    function readBatch() {{
-                        reader.readEntries(function(entries) {{
-                            if (!entries.length) {{
-                                Promise.all(collected.map(_walkEntry)).then(function(arrs) {{
+                    function readBatch() {
+                        reader.readEntries(function(entries) {
+                            if (!entries.length) {
+                                Promise.all(collected.map(_walkEntry)).then(function(arrs) {
                                     resolve([].concat.apply([], arrs));
-                                }});
-                            }} else {{
+                                });
+                            } else {
                                 collected.push.apply(collected, entries);
                                 readBatch();
-                            }}
-                        }}, function() {{ resolve(collected); }});
-                    }}
+                            }
+                        }, function() { resolve(collected); });
+                    }
                     readBatch();
-                }} else {{
+                } else {
                     resolve([]);
-                }}
-            }});
-        }}
+                }
+            });
+        }
 
-        function _initDbxUploader() {{
+        function _initDbxUploader() {
             const dz = document.getElementById('dbxDropzone');
             const inp = document.getElementById('dbxFileInput');
             const dirInp = document.getElementById('dbxFolderInput');
             if (!dz || !inp) return;
-            inp.addEventListener('change', function(e) {{
+            inp.addEventListener('change', function(e) {
                 _dbxAddFiles(e.target.files || []);
                 inp.value = '';
-            }});
-            if (dirInp) {{
-                dirInp.addEventListener('change', function(e) {{
+            });
+            if (dirInp) {
+                dirInp.addEventListener('change', function(e) {
                     _dbxAddFiles(e.target.files || []);
                     dirInp.value = '';
-                }});
-            }}
-            ['dragenter', 'dragover'].forEach(function(t) {{
-                dz.addEventListener(t, function(e) {{ e.preventDefault(); e.stopPropagation(); dz.classList.add('dragover'); }});
-            }});
-            ['dragleave', 'drop'].forEach(function(t) {{
-                dz.addEventListener(t, function(e) {{ e.preventDefault(); e.stopPropagation(); dz.classList.remove('dragover'); }});
-            }});
-            dz.addEventListener('drop', function(e) {{
+                });
+            }
+            ['dragenter', 'dragover'].forEach(function(t) {
+                dz.addEventListener(t, function(e) { e.preventDefault(); e.stopPropagation(); dz.classList.add('dragover'); });
+            });
+            ['dragleave', 'drop'].forEach(function(t) {
+                dz.addEventListener(t, function(e) { e.preventDefault(); e.stopPropagation(); dz.classList.remove('dragover'); });
+            });
+            dz.addEventListener('drop', function(e) {
                 const dt = e.dataTransfer;
                 if (!dt) return;
                 // Prefer the entries API so dropped folders work; fall back
                 // to dt.files for browsers without webkitGetAsEntry.
                 const items = dt.items;
-                if (items && items.length && typeof items[0].webkitGetAsEntry === 'function') {{
+                if (items && items.length && typeof items[0].webkitGetAsEntry === 'function') {
                     const entries = [];
-                    for (let i = 0; i < items.length; i++) {{
+                    for (let i = 0; i < items.length; i++) {
                         const ent = items[i].webkitGetAsEntry && items[i].webkitGetAsEntry();
                         if (ent) entries.push(ent);
-                    }}
-                    Promise.all(entries.map(_walkEntry)).then(function(arrs) {{
+                    }
+                    Promise.all(entries.map(_walkEntry)).then(function(arrs) {
                         const files = [].concat.apply([], arrs);
                         if (files.length) _dbxAddFiles(files);
-                    }});
-                }} else if (dt.files && dt.files.length) {{
+                    });
+                } else if (dt.files && dt.files.length) {
                     _dbxAddFiles(dt.files);
-                }}
-            }});
-        }}
+                }
+            });
+        }
 
         // ----- Group view: its own Databricks dropzone (re-wired after each poll
         // re-render; file state persists in _gvDbxFiles). Reuses the New-tab
         // helpers (_dbxAccept, _humanBytes, _escapeHtml, _walkEntry, _readDbxFilesAsBase64). -----
         const _gvDbxFiles = [];
-        function _gvDbxAccepted() {{ return _gvDbxFiles.filter(function(f) {{ return _dbxAccept(f.name); }}); }}
-        function _gvDbxAddFiles(fileList) {{
-            const seen = new Set(_gvDbxFiles.map(function(f) {{ return f.name + ':' + f.size; }}));
-            for (const f of fileList) {{
+        function _gvDbxAccepted() { return _gvDbxFiles.filter(function(f) { return _dbxAccept(f.name); }); }
+        function _gvDbxAddFiles(fileList) {
+            const seen = new Set(_gvDbxFiles.map(function(f) { return f.name + ':' + f.size; }));
+            for (const f of fileList) {
                 const k = f.name + ':' + f.size;
-                if (!seen.has(k)) {{ seen.add(k); _gvDbxFiles.push(f); }}
-            }}
+                if (!seen.has(k)) { seen.add(k); _gvDbxFiles.push(f); }
+            }
             _gvDbxRender();
-        }}
-        function _gvDbxRemove(idx) {{ if (idx >= 0 && idx < _gvDbxFiles.length) {{ _gvDbxFiles.splice(idx, 1); _gvDbxRender(); }} }}
-        function _gvDbxRender() {{
+        }
+        function _gvDbxRemove(idx) { if (idx >= 0 && idx < _gvDbxFiles.length) { _gvDbxFiles.splice(idx, 1); _gvDbxRender(); } }
+        function _gvDbxRender() {
             const list = document.getElementById('gvDbxFileList');
             const btn = document.getElementById('groupReportBtn');
             const accepted = _gvDbxAccepted();
-            if (list) {{
-                const rejected = _gvDbxFiles.filter(function(f) {{ return !_dbxAccept(f.name); }});
-                const chips = _gvDbxFiles.map(function(f, idx) {{
+            if (list) {
+                const rejected = _gvDbxFiles.filter(function(f) { return !_dbxAccept(f.name); });
+                const chips = _gvDbxFiles.map(function(f, idx) {
                     const ok = _dbxAccept(f.name);
                     return '<span class="dbx-file-chip' + (ok ? '' : ' invalid') + '">'
                         + _escapeHtml(f.name)
                         + '<span class="dbx-file-chip-size">' + _humanBytes(f.size) + '</span>'
                         + '<button type="button" class="dbx-file-chip-remove" title="Remove" onclick="_gvDbxRemove(' + idx + ')">&times;</button>'
                         + '</span>';
-                }}).join('');
+                }).join('');
                 let summary = '';
-                if (accepted.length) {{
-                    const tot = accepted.reduce(function(a, f) {{ return a + f.size; }}, 0);
+                if (accepted.length) {
+                    const tot = accepted.reduce(function(a, f) { return a + f.size; }, 0);
                     summary = accepted.length + ' file' + (accepted.length === 1 ? '' : 's') + ' ready &middot; '
                         + _humanBytes(tot) + ' total' + (rejected.length ? ' &middot; ' + rejected.length + ' ignored' : '');
-                }} else if (rejected.length) {{ summary = 'No recognized files yet'; }}
+                } else if (rejected.length) { summary = 'No recognized files yet'; }
                 list.innerHTML = chips + (summary ? '<div class="dbx-file-summary">' + summary + '</div>' : '');
-            }}
-            if (btn) {{
-                if (accepted.length) {{ btn.textContent = 'Generate report'; btn.classList.add('regen'); }}
-                else {{ btn.innerHTML = 'Open report &rarr;'; btn.classList.remove('regen'); }}
-            }}
-        }}
-        function _gvDbxWire() {{
+            }
+            if (btn) {
+                if (accepted.length) { btn.textContent = 'Generate report'; btn.classList.add('regen'); }
+                else { btn.innerHTML = 'Open report &rarr;'; btn.classList.remove('regen'); }
+            }
+        }
+        function _gvDbxWire() {
             const dz = document.getElementById('gvDbxDropzone');
             if (!dz) return;
-            if (!dz.dataset.wired) {{
+            if (!dz.dataset.wired) {
                 dz.dataset.wired = '1';
                 const inp = document.getElementById('gvDbxFileInput');
                 const dirInp = document.getElementById('gvDbxFolderInput');
-                if (inp) inp.addEventListener('change', function(e) {{ _gvDbxAddFiles(e.target.files || []); inp.value = ''; }});
-                if (dirInp) dirInp.addEventListener('change', function(e) {{ _gvDbxAddFiles(e.target.files || []); dirInp.value = ''; }});
-                ['dragenter', 'dragover'].forEach(function(t) {{
-                    dz.addEventListener(t, function(e) {{ e.preventDefault(); e.stopPropagation(); dz.classList.add('dragover'); }});
-                }});
-                ['dragleave', 'drop'].forEach(function(t) {{
-                    dz.addEventListener(t, function(e) {{ e.preventDefault(); e.stopPropagation(); dz.classList.remove('dragover'); }});
-                }});
-                dz.addEventListener('drop', function(e) {{
+                if (inp) inp.addEventListener('change', function(e) { _gvDbxAddFiles(e.target.files || []); inp.value = ''; });
+                if (dirInp) dirInp.addEventListener('change', function(e) { _gvDbxAddFiles(e.target.files || []); dirInp.value = ''; });
+                ['dragenter', 'dragover'].forEach(function(t) {
+                    dz.addEventListener(t, function(e) { e.preventDefault(); e.stopPropagation(); dz.classList.add('dragover'); });
+                });
+                ['dragleave', 'drop'].forEach(function(t) {
+                    dz.addEventListener(t, function(e) { e.preventDefault(); e.stopPropagation(); dz.classList.remove('dragover'); });
+                });
+                dz.addEventListener('drop', function(e) {
                     const dt = e.dataTransfer; if (!dt) return;
                     const items = dt.items;
-                    if (items && items.length && typeof items[0].webkitGetAsEntry === 'function') {{
+                    if (items && items.length && typeof items[0].webkitGetAsEntry === 'function') {
                         const entries = [];
-                        for (let i = 0; i < items.length; i++) {{ const ent = items[i].webkitGetAsEntry && items[i].webkitGetAsEntry(); if (ent) entries.push(ent); }}
-                        Promise.all(entries.map(_walkEntry)).then(function(arrs) {{ const files = [].concat.apply([], arrs); if (files.length) _gvDbxAddFiles(files); }});
-                    }} else if (dt.files && dt.files.length) {{ _gvDbxAddFiles(dt.files); }}
-                }});
-            }}
+                        for (let i = 0; i < items.length; i++) { const ent = items[i].webkitGetAsEntry && items[i].webkitGetAsEntry(); if (ent) entries.push(ent); }
+                        Promise.all(entries.map(_walkEntry)).then(function(arrs) { const files = [].concat.apply([], arrs); if (files.length) _gvDbxAddFiles(files); });
+                    } else if (dt.files && dt.files.length) { _gvDbxAddFiles(dt.files); }
+                });
+            }
             _gvDbxRender();   // restore chips + button label after a re-render
-        }}
+        }
 
-        async function generateReport() {{
+        async function generateReport() {
             const urls = collectUrls();
             const err = document.getElementById('newError');
             err.textContent = '';
-            if (urls.length === 0) {{
+            if (urls.length === 0) {
                 err.textContent = 'Add at least one Report Portal launch URL.';
                 return;
-            }}
-            if (urls.length > MAX_INBOXES) {{
+            }
+            if (urls.length > MAX_INBOXES) {
                 err.textContent = 'Too many URLs (max ' + MAX_INBOXES + ').';
                 return;
-            }}
+            }
             setBusy(true,
                 urls.length === 1 ? 'Generating single-launch report\u2026' : 'Generating comparison of ' + urls.length + ' launches\u2026',
                 'Fetching Report Portal logs & rendering HTML');
-            try {{
+            try {
                 let dbxFiles = [];
-                const acceptedCount = _dbxFiles.filter(function(f) {{ return _dbxAccept(f.name); }}).length;
-                if (acceptedCount > 0) {{
+                const acceptedCount = _dbxFiles.filter(function(f) { return _dbxAccept(f.name); }).length;
+                if (acceptedCount > 0) {
                     setBusy(true,
                         'Reading ' + acceptedCount + ' log file' + (acceptedCount === 1 ? '' : 's') + '…',
                         'Encoding for upload');
                     setProgress(0);
-                    try {{
-                        dbxFiles = await _readDbxFilesAsBase64(function(done, total, _name) {{
+                    try {
+                        dbxFiles = await _readDbxFilesAsBase64(function(done, total, _name) {
                             setProgress(Math.round((done / total) * 100));
                             setBusy(true,
                                 'Reading log file ' + done + ' / ' + total + '…',
                                 'Encoding for upload');
-                        }});
-                    }} catch (e) {{
+                        });
+                    } catch (e) {
                         err.textContent = 'Failed to read uploaded files: ' + (e && e.message ? e.message : 'unknown');
                         return;
-                    }}
+                    }
                     setProgress(null);
-                }}
+                }
                 setBusy(true,
                     urls.length === 1 ? 'Generating single-launch report…' : 'Generating comparison of ' + urls.length + ' launches…',
                     dbxFiles.length
                         ? 'Server: fetching RP logs, parsing Databricks events, rendering HTML'
                         : 'Fetching Report Portal logs & rendering HTML');
                 let res;
-                try {{
-                    res = await fetch('/api/generate', {{
+                try {
+                    res = await fetch('/api/generate', {
                         method: 'POST',
-                        headers: {{'Content-Type': 'application/json'}},
-                        body: JSON.stringify({{
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({
                             urls: urls,
                             databricks_files: dbxFiles,
-                        }}),
-                    }});
-                }} catch (_netErr) {{
+                        }),
+                    });
+                } catch (_netErr) {
                     err.textContent = GENERIC_ERROR;
                     return;
-                }}
-                if (!res.ok) {{
+                }
+                if (!res.ok) {
                     err.textContent = GENERIC_ERROR;
                     return;
-                }}
-                const data = await res.json().catch(function() {{ return {{}}; }});
-                if (!data || !data.id || !data.report_password) {{
+                }
+                const data = await res.json().catch(function() { return {}; });
+                if (!data || !data.id || !data.report_password) {
                     err.textContent = GENERIC_ERROR;
                     return;
-                }}
+                }
                 // Stage the report behind the password panel. The user MUST
                 // see / copy the password before they get to the report so
                 // they're never locked out by missing it. Auto-forwarding
                 // is intentionally NOT done here.
                 _pendingReport = data;
                 _showPasswordPanel(data.report_password);
-            }} finally {{
+            } finally {
                 setBusy(false);
-            }}
-        }}
+            }
+        }
 
-        function _showPasswordPanel(password) {{
+        function _showPasswordPanel(password) {
             document.getElementById('pwReadout').value = password;
             document.getElementById('pwPanel').hidden = false;
             // Hide the form chrome so the panel takes focus.
@@ -7115,9 +7121,9 @@ SPA_HTML = f"""<!DOCTYPE html>
             const ro = document.getElementById('pwReadout');
             ro.focus();
             ro.select();
-        }}
+        }
 
-        function resetGenerateUI() {{
+        function resetGenerateUI() {
             // Clear pending state, restore the form chrome, blank the form.
             _pendingReport = null;
             document.getElementById('pwPanel').hidden = true;
@@ -7130,33 +7136,33 @@ SPA_HTML = f"""<!DOCTYPE html>
             document.getElementById('newError').textContent = '';
             renderInboxes(['']);
             _dbxReset();
-        }}
+        }
 
-        async function copyGeneratedPassword() {{
+        async function copyGeneratedPassword() {
             const ro = document.getElementById('pwReadout');
             const btn = document.getElementById('pwCopyBtn');
             const pw = ro.value;
             if (!pw) return;
-            try {{
-                if (navigator.clipboard && navigator.clipboard.writeText) {{
+            try {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
                     await navigator.clipboard.writeText(pw);
-                }} else {{
+                } else {
                     // Fallback for browsers that don't expose the async
                     // Clipboard API on http:// origins; selects the text
                     // and uses the legacy execCommand path.
                     ro.focus();
                     ro.select();
                     document.execCommand('copy');
-                }}
+                }
                 btn.textContent = 'Copied';
-                setTimeout(function() {{ btn.textContent = 'Copy'; }}, 1400);
-            }} catch (_e) {{
+                setTimeout(function() { btn.textContent = 'Copy'; }, 1400);
+            } catch (_e) {
                 btn.textContent = 'Copy failed';
-                setTimeout(function() {{ btn.textContent = 'Copy'; }}, 1800);
-            }}
-        }}
+                setTimeout(function() { btn.textContent = 'Copy'; }, 1800);
+            }
+        }
 
-        async function showGeneratedReport() {{
+        async function showGeneratedReport() {
             if (!_pendingReport) return;
             const rep = _pendingReport;
             _selectedId = rep.id;
@@ -7165,41 +7171,41 @@ SPA_HTML = f"""<!DOCTYPE html>
             showTab('reports');
             await refreshReports();
             openReport(rep);
-        }}
+        }
 
-        async function refreshReports() {{
-            try {{
-                const res = await fetch('/api/reports', {{cache: 'no-store'}});
-                if (!res.ok) {{
-                    _reportList = {{sprints: [], error: GENERIC_ERROR}};
-                }} else {{
+        async function refreshReports() {
+            try {
+                const res = await fetch('/api/reports', {cache: 'no-store'});
+                if (!res.ok) {
+                    _reportList = {sprints: [], error: GENERIC_ERROR};
+                } else {
                     _reportList = await res.json();
-                }}
-            }} catch (_netErr) {{
-                _reportList = {{sprints: [], error: GENERIC_ERROR}};
-            }}
+                }
+            } catch (_netErr) {
+                _reportList = {sprints: [], error: GENERIC_ERROR};
+            }
             renderReports();
-        }}
+        }
 
-        function renderReports() {{
+        function renderReports() {
             // We render INTO sidebarContent (the head + collapse button live
             // in sidebar-head, above it and outside the content scroll).
             const slot = document.getElementById('sidebarContent');
-            if (_reportList.error) {{
+            if (_reportList.error) {
                 slot.innerHTML = '<div class="report-empty" style="color:var(--red)">' + escapeHtml(_reportList.error) + '</div>';
                 return;
-            }}
-            if (!_reportList.sprints || _reportList.sprints.length === 0) {{
+            }
+            if (!_reportList.sprints || _reportList.sprints.length === 0) {
                 slot.innerHTML = '<div class="report-empty">No reports yet.<br>Generate one from the <strong style="color:var(--bronze)">01. New</strong> tab.</div>';
                 return;
-            }}
+            }
             const today = new Date().toISOString().slice(0, 10);
             // Sprint expand state is per-sprint, persisted in localStorage so
             // the user's reading preference survives reloads. The current
             // sprint is open by default; older sprints are collapsed.
             const expandedMap = _readSprintExpandedMap();
             let html = '';
-            _reportList.sprints.forEach(function(sprint) {{
+            _reportList.sprints.forEach(function(sprint) {
                 const isCurrent = (sprint.start <= today && today < sprint.end);
                 // Default-open the current sprint, otherwise honor the user's
                 // saved choice (default closed).
@@ -7217,7 +7223,7 @@ SPA_HTML = f"""<!DOCTYPE html>
                     + '<span class="sprint-count">' + count + '</span>'
                     + '</div>';
                 html += '<div class="sprint-reports">';
-                sprint.reports.forEach(function(rep) {{
+                sprint.reports.forEach(function(rep) {
                     const sel = (rep.id === _selectedId) ? ' selected' : '';
                     // Build the visible title client-side from generated_at
                     // (ISO 8601 w/ offset) so the viewer always sees their
@@ -7232,12 +7238,12 @@ SPA_HTML = f"""<!DOCTYPE html>
                         + '<span class="report-title" title="' + escapeHtml(localTitle) + '">'
                         + escapeHtml(localTitle) + '</span>'
                         + '</div>';
-                }});
+                });
                 html += '</div>';   // /.sprint-reports
                 html += '</div>';   // /.sprint-group
-            }});
+            });
             slot.innerHTML = html;
-        }}
+        }
 
         // ---------- Sidebar / sprint collapse state ----------
         // Persist sidebar collapsed-ness and per-sprint expand state in
@@ -7247,95 +7253,95 @@ SPA_HTML = f"""<!DOCTYPE html>
         const _LS_SIDEBAR = 'dokimos_sidebar_collapsed_v1';
         const _LS_SPRINTS = 'dokimos_sprint_expanded_v1';
 
-        function _readSprintExpandedMap() {{
-            try {{
+        function _readSprintExpandedMap() {
+            try {
                 const raw = localStorage.getItem(_LS_SPRINTS);
-                if (!raw) return {{}};
+                if (!raw) return {};
                 const parsed = JSON.parse(raw);
-                return (parsed && typeof parsed === 'object') ? parsed : {{}};
-            }} catch (_e) {{ return {{}}; }}
-        }}
-        function _writeSprintExpandedMap(map) {{
-            try {{ localStorage.setItem(_LS_SPRINTS, JSON.stringify(map)); }} catch (_e) {{}}
-        }}
+                return (parsed && typeof parsed === 'object') ? parsed : {};
+            } catch (_e) { return {}; }
+        }
+        function _writeSprintExpandedMap(map) {
+            try { localStorage.setItem(_LS_SPRINTS, JSON.stringify(map)); } catch (_e) {}
+        }
 
-        function toggleSprintGroup(labelEl) {{
+        function toggleSprintGroup(labelEl) {
             const group = labelEl.parentElement;
             const wasExpanded = group.classList.contains('expanded');
             group.classList.toggle('expanded', !wasExpanded);
             labelEl.classList.toggle('expanded', !wasExpanded);
             const sprint = group.getAttribute('data-sprint');
-            if (sprint) {{
+            if (sprint) {
                 const map = _readSprintExpandedMap();
                 map[sprint] = !wasExpanded;
                 _writeSprintExpandedMap(map);
-            }}
-        }}
+            }
+        }
 
-        function _applySidebarState() {{
+        function _applySidebarState() {
             const layout = document.getElementById('reportsLayout');
             const toggle = document.getElementById('sidebarToggle');
             if (!layout || !toggle) return;
             let collapsed = false;
-            try {{ collapsed = (localStorage.getItem(_LS_SIDEBAR) === '1'); }} catch (_e) {{}}
+            try { collapsed = (localStorage.getItem(_LS_SIDEBAR) === '1'); } catch (_e) {}
             layout.classList.toggle('sidebar-collapsed', collapsed);
             toggle.innerHTML = collapsed ? '&raquo;' : '&laquo;';
             toggle.title = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
-        }}
+        }
 
-        function toggleSidebar() {{
+        function toggleSidebar() {
             const layout = document.getElementById('reportsLayout');
             if (!layout) return;
             const willCollapse = !layout.classList.contains('sidebar-collapsed');
-            try {{ localStorage.setItem(_LS_SIDEBAR, willCollapse ? '1' : '0'); }} catch (_e) {{}}
+            try { localStorage.setItem(_LS_SIDEBAR, willCollapse ? '1' : '0'); } catch (_e) {}
             _applySidebarState();
-        }}
+        }
 
-        function escapeHtml(s) {{
+        function escapeHtml(s) {
             return String(s)
                 .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
                 .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
-        }}
+        }
 
         // Format a report's generated-at timestamp in the viewer's local
         // timezone. Server stores generated_at as ISO 8601 with offset (e.g.
         // "2026-05-29T05:32:14-07:00"), so `new Date(...)` parses it
         // unambiguously and we re-render via Intl in the browser locale.
-        function _formatLocalReportTitle(iso, numLaunches, fallback) {{
+        function _formatLocalReportTitle(iso, numLaunches, fallback) {
             const n = (typeof numLaunches === 'number') ? numLaunches : 0;
             const suffix = (n === 1) ? '1 launch' : (n + ' launches');
             if (!iso) return fallback || ('— (' + suffix + ')');
             const d = new Date(iso);
             if (isNaN(d.getTime())) return fallback || ('— (' + suffix + ')');
-            try {{
-                const fmt = new Intl.DateTimeFormat(undefined, {{
+            try {
+                const fmt = new Intl.DateTimeFormat(undefined, {
                     year: 'numeric', month: '2-digit', day: '2-digit',
                     hour: '2-digit', minute: '2-digit',
                     hour12: false
-                }});
+                });
                 // Intl emits a localized order ("MM/DD/YYYY HH:MM" in en-US,
                 // "DD.MM.YYYY HH:MM" in de-DE, etc). That's the right thing
                 // to do -- whichever locale the viewer's browser is in, the
                 // title reads naturally for them.
                 return fmt.format(d) + '  (' + suffix + ')';
-            }} catch (_e) {{
+            } catch (_e) {
                 return fallback || (iso + '  (' + suffix + ')');
-            }}
-        }}
+            }
+        }
 
         const PUBLIC_REPORT_ORIGIN = 'https://dokimos-perf.chiron.systems';
 
-        function openReportFromClick(el) {{
+        function openReportFromClick(el) {
             const titleEl = el.querySelector('.report-title');
-            openReport({{
+            openReport({
                 id:        el.getAttribute('data-id'),
                 url:       el.getAttribute('data-url'),
                 share_url: el.getAttribute('data-share-url') || '',
                 title:     titleEl ? titleEl.textContent : ''
-            }});
-        }}
+            });
+        }
 
-        function openReport(rep) {{
+        function openReport(rep) {
             _selectedId = rep.id;
             renderReports();
             const viewer = document.getElementById('reportViewer');
@@ -7352,24 +7358,24 @@ SPA_HTML = f"""<!DOCTYPE html>
                 +     ' onclick="copyReportLink(this)">Copy link</button>'
                 + '</div>'
                 + '<iframe src="' + escapeHtml(iframeUrl) + '"></iframe>';
-        }}
+        }
 
-        async function copyReportLink(btn) {{
+        async function copyReportLink(btn) {
             const url = btn.getAttribute('data-url');
             if (!url) return;
-            try {{
+            try {
                 await navigator.clipboard.writeText(url);
-            }} catch (_e) {{
-                try {{ window.prompt('Copy this link:', url); return; }} catch (_e2) {{ return; }}
-            }}
+            } catch (_e) {
+                try { window.prompt('Copy this link:', url); return; } catch (_e2) { return; }
+            }
             const orig = btn.textContent;
             btn.textContent = 'Copied!';
             btn.classList.add('copied');
-            setTimeout(function() {{
+            setTimeout(function() {
                 btn.textContent = orig;
                 btn.classList.remove('copied');
-            }}, 1500);
-        }}
+            }, 1500);
+        }
 
         renderInboxes(['']);
         _initDbxUploader();
@@ -7384,40 +7390,41 @@ SPA_HTML = f"""<!DOCTYPE html>
         // /pipelines        -> Pipelines tab, no selection
         // /pipelines/<id>   -> Pipelines tab, that pipeline auto-selected
         // /reports          -> Reports tab
-        function _routeFromPath(path, fromPop) {{
+        function _routeFromPath(path, fromPop) {
             const gm = (path || '/').match(/^\\/groups\\/([A-Za-z0-9_-]+)\\/?$/);
-            if (gm) {{
-                showTab('pipelines', {{fromPop: fromPop}});
-                _selectGroup(gm[1], {{fromPop: fromPop}});
+            if (gm) {
+                showTab('pipelines', {fromPop: fromPop});
+                _selectGroup(gm[1], {fromPop: fromPop});
                 return;
-            }}
+            }
             const m = (path || '/').match(/^\\/pipelines\\/([A-Za-z0-9_-]+)\\/?$/);
-            if (m) {{
+            if (m) {
                 _selectedPipelineId = m[1];
-                showTab('pipelines', {{fromPop: fromPop}});
+                showTab('pipelines', {fromPop: fromPop});
                 // _enterPipelinesTab already selects _selectedPipelineId if set.
                 return;
-            }}
-            if (path === '/pipelines' || path === '/pipelines/') {{
+            }
+            if (path === '/pipelines' || path === '/pipelines/') {
                 _selectedPipelineId = null;
-                showTab('pipelines', {{fromPop: fromPop}});
+                showTab('pipelines', {fromPop: fromPop});
                 return;
-            }}
+            }
             // /tests merged into pipelines — keep old links working.
-            if (path === '/tests'   || path === '/tests/')   {{ showTab('pipelines', {{fromPop: fromPop}}); return; }}
-            if (path === '/reports' || path === '/reports/') {{ showTab('reports', {{fromPop: fromPop}}); return; }}
+            if (path === '/tests'   || path === '/tests/')   { showTab('pipelines', {fromPop: fromPop}); return; }
+            if (path === '/reports' || path === '/reports/') { showTab('reports', {fromPop: fromPop}); return; }
             // default: the New tab in perf; the regression surface has no New
             // tab, so it lands on the run configuration (Pipelines) instead.
-            showTab(REPORTS_ENABLED ? 'new' : 'pipelines', {{fromPop: fromPop}});
-        }}
-        window.addEventListener('popstate', function() {{
+            showTab(REPORTS_ENABLED ? 'new' : 'pipelines', {fromPop: fromPop});
+        }
+        window.addEventListener('popstate', function() {
             _routeFromPath(window.location.pathname.slice(BP.length) || '/', true);
-        }});
+        });
         _routeFromPath(window.location.pathname.slice(BP.length) || '/', false);
     </script>
 </body>
 </html>
 """
+SPA_HTML = _SPA_HTML_HEAD + _SPA_HTML_MIDDLE + _SPA_HTML_TAIL
 
 
 # When mounted under a reverse-proxy sub-path, prefix every client-side fetch
@@ -7431,108 +7438,155 @@ if BASE_PATH:
 # --------------------------------------------------------------------------- #
 # HTTP handler
 # --------------------------------------------------------------------------- #
+MAX_ITERATIONS = 50
+DOCKER_CANCEL_TIMEOUT_SEC = 30
+MAX_BODY_BYTES = 100_000_000
+NOT_FOUND_TYPE = "text/plain; charset=utf-8"
+ENV_REQUIRED_MESSAGE = "env must be uat or prod"
+PIPELINE_LOG_VIEW_KEYS = (
+    "name", "status", "kind", "env", "parallel", "feature", "tests", "max_runtime_sec",
+    "scenario_retry", "scenario_count", "scenario_total", "est_runtime_sec", "progress",
+    "created_at", "scheduled_for", "started_at", "finished_at", "rp_url", "group_id",
+    "group_name", "iteration_index", "iteration_count",
+)
+MEMBER_VIEW_KEYS = (
+    "iteration_index", "status", "rp_url", "scenario_count", "env", "parallel",
+    "scenario_retry", "max_runtime_sec", "est_runtime_sec", "feature", "tests",
+    "started_at", "finished_at",
+)
+REPORT_CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+}
+ASSET_CONTENT_TYPES = {
+    ".svg":  "image/svg+xml",
+    ".png":  "image/png",
+    ".jpg":  "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif":  "image/gif",
+    ".ico":  "image/x-icon",
+}
+SPA_PAGE_PATHS = ("/", "/index.html", "/tests", "/pipelines", "/reports", "/new")
+
+
+def _is_safe_id(candidate: str) -> bool:
+    return bool(candidate) and all(char.isalnum() or char in "-_" for char in candidate)
+
+
+def _between(path: str, prefix: str, suffix: str) -> str:
+    return path[len(prefix):len(path) - len(suffix)]
+
+
+def _read_file_bytes(path: str) -> bytes | None:
+    try:
+        with open(path, "rb") as source_file:
+            return source_file.read()
+    except OSError:
+        return None
+
+
 class _SpaHandler(http.server.BaseHTTPRequestHandler):
     server_version = "DokimosPerformance/1.0"
 
-    def log_message(self, format, *format_args):
+    def log_message(self, message_format: str, *format_args: object) -> None:
         if os.environ.get("RP_PERF_REPORT_VERBOSE") == "1":
-            super().log_message(format, *format_args)
+            super().log_message(message_format, *format_args)
 
     # ---- send helpers ----
-    def _send(self, status, content_type, body, *,
-              cache_control="no-store", extra_headers=None):
+    def _send(self, status: int, content_type: str, content: bytes, *,
+              cache_control: str = "no-store",
+              extra_headers: list[tuple[str, str]] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", cache_control)
-        if extra_headers:
-            for k, v in extra_headers:
-                self.send_header(k, v)
+        for header_name, header_value in extra_headers or ():
+            self.send_header(header_name, header_value)
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(content)
 
-    def _send_json(self, status, obj, *, extra_headers=None):
-        body = json.dumps(obj).encode("utf-8")
-        self._send(status, "application/json; charset=utf-8", body,
+    def _send_json(self, status: int, payload: object, *,
+                   extra_headers: list[tuple[str, str]] | None = None) -> None:
+        encoded = json.dumps(payload).encode("utf-8")
+        self._send(status, "application/json; charset=utf-8", encoded,
                    extra_headers=extra_headers)
 
-    def _bad_request(self, msg):
-        self._send_json(400, {"error": msg})
+    def _bad_request(self, message: str) -> None:
+        self._send_json(400, {"error": message})
 
-    def _server_error(self, msg):
-        self._send_json(500, {"error": msg})
+    def _server_error(self, message: str) -> None:
+        self._send_json(500, {"error": message})
+
+    def _not_found(self) -> None:
+        self._send(404, NOT_FOUND_TYPE, b"Not found")
+
+    def _json_not_found(self) -> None:
+        self._send_json(404, {"error": "not found"})
 
     # ---- GET ----
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0]
-        path = _strip_base(path)
+        path = _strip_base(self.path.split("?", 1)[0])
+        for route in (self._get_pages, self._get_api, self._get_databricks, self._get_files):
+            if route(path):
+                return
+        self._not_found()
 
-        # Public routes:
-        if path in ("/favicon.ico",):
+    def _get_pages(self, path: str) -> bool:
+        if path == "/favicon.ico":
             self._send(204, "image/x-icon", b"")
-            return
-
-        # / -> SPA. No login gate anymore -- the only password barrier is
-        # the per-report encryption inside each report's HTML.
-        # Tab and per-pipeline routes resolve to the same SPA HTML; the
-        # client-side router reads `location.pathname` on load to choose
-        # the right tab + (for pipelines) auto-select a pipeline.
+            return True
         if (
-            path in ("/", "/index.html")
-            or path in ("/tests", "/pipelines", "/reports", "/new")
-            or path.startswith("/pipelines/")
-            or path.startswith("/groups/")
+            path in SPA_PAGE_PATHS
+            or path.startswith(("/pipelines/", "/groups/"))
         ):
             self._send(200, "text/html; charset=utf-8", SPA_HTML.encode("utf-8"))
-            return
+            return True
+        return False
 
+    def _get_api(self, path: str) -> bool:
         if path == "/api/reports":
             self._send_json(200, _list_reports())
-            return
-        if path == "/api/tests/tree":
+        elif path == "/api/tests/tree":
             self._handle_tests_tree()
-            return
-        if path == "/api/tests/file":
+        elif path == "/api/tests/file":
             self._handle_tests_file()
-            return
-        if path == "/api/tests/envs":
+        elif path == "/api/tests/envs":
             self._send_json(200, {"environments": _discover_environments()})
-            return
-        if path == "/api/pipelines":
+        elif path == "/api/pipelines":
             self._send_json(200, {"pipelines": _load_pipelines()})
-            return
-        if path.startswith("/api/pipelines/") and path.endswith("/logs"):
-            pid = path[len("/api/pipelines/"):-len("/logs")]
-            self._handle_pipeline_logs(pid)
-            return
+        elif path.startswith("/api/pipelines/") and path.endswith("/logs"):
+            self._handle_pipeline_logs(_between(path, "/api/pipelines/", "/logs"))
+        elif path.startswith("/api/groups/"):
+            self._handle_group_detail(path[len("/api/groups/"):])
+        else:
+            return False
+        return True
+
+    def _get_databricks(self, path: str) -> bool:
         if path == "/api/databricks/auth":
             self._handle_dbx_auth()
-            return
-        if path == "/api/databricks/jobs":
+        elif path == "/api/databricks/jobs":
             self._handle_dbx_jobs()
-            return
-        if path.startswith("/api/databricks/download/") and path.endswith("/zip"):
-            self._handle_dbx_download_zip(path[len("/api/databricks/download/"):-len("/zip")])
-            return
-        if path.startswith("/api/databricks/download/"):
+        elif path.startswith("/api/databricks/download/") and path.endswith("/zip"):
+            self._handle_dbx_download_zip(_between(path, "/api/databricks/download/", "/zip"))
+        elif path.startswith("/api/databricks/download/"):
             self._handle_dbx_download_status(path[len("/api/databricks/download/"):])
-            return
-        if path.startswith("/api/groups/"):
-            self._handle_group_detail(path[len("/api/groups/"):])
-            return
+        else:
+            return False
+        return True
+
+    def _get_files(self, path: str) -> bool:
         if path.startswith("/reports/"):
             self._serve_report_file(path)
-            return
-        if path.startswith("/r/"):
+        elif path.startswith("/r/"):
             self._redirect_by_share_hash(path[len("/r/"):])
-            return
-        if path.startswith("/assets/"):
+        elif path.startswith("/assets/"):
             self._serve_static_asset(path)
-            return
+        else:
+            return False
+        return True
 
-        self._send(404, "text/plain; charset=utf-8", b"Not found")
-
-    def _redirect_by_share_hash(self, share_hash: str):
+    def _redirect_by_share_hash(self, share_hash: str) -> None:
         """Resolve a /r/<hash> URL and serve the report's index.html in-place.
 
         We deliberately do NOT 302 to the canonical /reports/<...>/ URL --
@@ -7545,182 +7599,173 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         entropy, no per-report secret); knowing it does NOT unlock the
         report -- the per-report AES-GCM password is still required.
         """
-        if not share_hash or not all(c.isalnum() or c in "-_" for c in share_hash):
-            self._send(404, "text/plain; charset=utf-8", b"Not found")
-            return
-        if not os.path.isdir(REPORTS_DIR):
-            self._send(404, "text/plain; charset=utf-8", b"Not found")
+        if not _is_safe_id(share_hash) or not os.path.isdir(REPORTS_DIR):
+            self._not_found()
             return
         for sprint_dirname in os.listdir(REPORTS_DIR):
             sprint_path = os.path.join(REPORTS_DIR, sprint_dirname)
             if not os.path.isdir(sprint_path):
                 continue
             for report_dirname in os.listdir(sprint_path):
-                meta_path = os.path.join(sprint_path, report_dirname, "metadata.json")
-                if not os.path.isfile(meta_path):
-                    continue
-                try:
-                    with open(meta_path) as fp:
-                        meta = json.load(fp)
-                except (OSError, ValueError):
-                    continue
-                if meta.get("share_hash") == share_hash:
-                    abs_path = os.path.realpath(
-                        os.path.join(sprint_path, report_dirname, "index.html"))
-                    if not abs_path.startswith(os.path.realpath(REPORTS_DIR) + os.sep):
-                        self._send(403, "text/plain; charset=utf-8", b"Forbidden")
-                        return
-                    if not os.path.isfile(abs_path):
-                        self._send(404, "text/plain; charset=utf-8", b"Not found")
-                        return
-                    try:
-                        with open(abs_path, "rb") as fp:
-                            body = fp.read()
-                    except OSError as e:
-                        self._server_error(f"could not read report: {e}")
-                        return
-                    self._send(200, "text/html; charset=utf-8", body,
-                               cache_control="public, max-age=3600")
+                if self._serve_if_hash_matches(sprint_path, report_dirname, share_hash):
                     return
-        self._send(404, "text/plain; charset=utf-8", b"Not found")
+        self._not_found()
 
-    def _serve_report_file(self, path):
+    def _serve_if_hash_matches(self, sprint_path: str, report_dirname: str, share_hash: str) -> bool:
+        meta_path = os.path.join(sprint_path, report_dirname, "metadata.json")
+        if not os.path.isfile(meta_path):
+            return False
+        try:
+            with open(meta_path) as meta_file:
+                meta = json.load(meta_file)
+        except (OSError, ValueError):
+            return False
+        if not isinstance(meta, dict) or meta.get("share_hash") != share_hash:
+            return False
+        report_file = os.path.realpath(os.path.join(sprint_path, report_dirname, "index.html"))
+        if not report_file.startswith(os.path.realpath(REPORTS_DIR) + os.sep):
+            self._send(403, NOT_FOUND_TYPE, b"Forbidden")
+        elif not os.path.isfile(report_file):
+            self._not_found()
+        else:
+            try:
+                with open(report_file, "rb") as source_file:
+                    content = source_file.read()
+            except OSError as error:
+                self._server_error(f"could not read report: {error}")
+                return True
+            self._send(200, "text/html; charset=utf-8", content,
+                       cache_control="public, max-age=3600")
+        return True
+
+    def _serve_report_file(self, path: str) -> None:
         rel = path[len("/reports/"):].lstrip("/")
         abs_path = os.path.realpath(os.path.join(REPORTS_DIR, rel))
         # SECURITY-REVIEW: prevent path traversal escapes outside REPORTS_DIR.
         # realpath() also resolves any encoded '../' so re-check the prefix.
         if not abs_path.startswith(os.path.realpath(REPORTS_DIR) + os.sep):
-            self._send(403, "text/plain; charset=utf-8", b"Forbidden")
+            self._send(403, NOT_FOUND_TYPE, b"Forbidden")
             return
         if not os.path.isfile(abs_path):
-            self._send(404, "text/plain; charset=utf-8", b"Not found")
+            self._not_found()
             return
-        ext = os.path.splitext(abs_path)[1].lower()
-        ctype = {
-            ".html": "text/html; charset=utf-8",
-            ".json": "application/json; charset=utf-8",
-        }.get(ext, "application/octet-stream")
+        extension = os.path.splitext(abs_path)[1].lower()
+        content_type = REPORT_CONTENT_TYPES.get(extension, "application/octet-stream")
         try:
-            with open(abs_path, "rb") as fp:
-                body = fp.read()
-        except OSError as e:
-            self._server_error(f"could not read report: {e}")
+            with open(abs_path, "rb") as source_file:
+                content = source_file.read()
+        except OSError as error:
+            self._server_error(f"could not read report: {error}")
             return
-        # Saved reports never change, so allow long caching.
-        self._send(200, ctype, body, cache_control="public, max-age=3600")
+        self._send(200, content_type, content, cache_control="public, max-age=3600")
 
-    def _serve_static_asset(self, path: str):
+    def _serve_static_asset(self, path: str) -> None:
         """Serve a file shipped with the package under ``assets/`` (icons,
         logos, etc.). Read-only -- the SPA never writes to this directory."""
         rel = path[len("/assets/"):].lstrip("/")
         abs_path = os.path.realpath(os.path.join(ASSETS_DIR, rel))
         # SECURITY-REVIEW: same path-traversal guard as the reports handler.
-        # ASSETS_DIR is a small directory shipped with the package, so the
-        # realpath + prefix check is enough -- we never construct paths
-        # outside it.
         if not abs_path.startswith(os.path.realpath(ASSETS_DIR) + os.sep):
-            self._send(403, "text/plain; charset=utf-8", b"Forbidden")
+            self._send(403, NOT_FOUND_TYPE, b"Forbidden")
             return
         if not os.path.isfile(abs_path):
-            self._send(404, "text/plain; charset=utf-8", b"Not found")
+            self._not_found()
             return
-        ext = os.path.splitext(abs_path)[1].lower()
-        ctype = {
-            ".svg":  "image/svg+xml",
-            ".png":  "image/png",
-            ".jpg":  "image/jpeg",
-            ".jpeg": "image/jpeg",
-            ".gif":  "image/gif",
-            ".ico":  "image/x-icon",
-        }.get(ext, "application/octet-stream")
+        extension = os.path.splitext(abs_path)[1].lower()
+        content_type = ASSET_CONTENT_TYPES.get(extension, "application/octet-stream")
         try:
-            with open(abs_path, "rb") as fp:
-                body = fp.read()
-        except OSError as e:
-            self._server_error(f"could not read asset: {e}")
+            with open(abs_path, "rb") as source_file:
+                content = source_file.read()
+        except OSError as error:
+            self._server_error(f"could not read asset: {error}")
             return
-        # Assets are immutable per release; safe to cache aggressively.
-        self._send(200, ctype, body, cache_control="public, max-age=86400")
+        self._send(200, content_type, content, cache_control="public, max-age=86400")
 
     # ---- POST ----
     def do_POST(self) -> None:
-        path = self.path.split("?", 1)[0]
-        path = _strip_base(path)
+        path = _strip_base(self.path.split("?", 1)[0])
+        for route in (self._post_exact, self._post_pipeline_actions, self._post_group_actions):
+            if route(path):
+                return
+        self._not_found()
+
+    def _post_exact(self, path: str) -> bool:
         if path == "/api/generate":
             self._handle_generate()
-            return
-        if path == "/api/pipelines":
+        elif path == "/api/pipelines":
             self._handle_pipeline_create()
-            return
-        if path == "/api/pipelines/cleanup":
+        elif path == "/api/pipelines/cleanup":
             self._handle_pipeline_cleanup()
-            return
-        if path.startswith("/api/pipelines/") and path.endswith("/rerun"):
-            pid = path[len("/api/pipelines/"):-len("/rerun")]
-            self._handle_pipeline_rerun(pid)
-            return
-        if path.startswith("/api/pipelines/") and path.endswith("/cancel"):
-            pid = path[len("/api/pipelines/"):-len("/cancel")]
-            self._handle_pipeline_cancel(pid)
-            return
-        if path.startswith("/api/pipelines/") and path.endswith("/remove"):
-            pid = path[len("/api/pipelines/"):-len("/remove")]
-            self._handle_pipeline_remove(pid)
-            return
-        if path.startswith("/api/groups/") and path.endswith("/forget-password"):
-            self._handle_group_forget_password(path[len("/api/groups/"):-len("/forget-password")])
-            return
-        if path.startswith("/api/groups/") and path.endswith("/generate"):
-            self._handle_group_generate(path[len("/api/groups/"):-len("/generate")])
-            return
-        if path.startswith("/api/groups/") and path.endswith("/rerun"):
-            self._handle_group_rerun(path[len("/api/groups/"):-len("/rerun")])
-            return
-        if path.startswith("/api/groups/") and path.endswith("/remove"):
-            self._handle_group_remove(path[len("/api/groups/"):-len("/remove")])
-            return
-        if path == "/api/databricks/match-run":
+        elif path == "/api/databricks/match-run":
             self._handle_dbx_match_run()
-            return
-        if path == "/api/databricks/download":
+        elif path == "/api/databricks/download":
             self._handle_dbx_download_start()
-            return
-        self._send(404, "text/plain; charset=utf-8", b"Not found")
+        else:
+            return False
+        return True
 
-    def _read_json_body(self, max_bytes: int = 100_000_000):
+    def _post_pipeline_actions(self, path: str) -> bool:
+        if not path.startswith("/api/pipelines/"):
+            return False
+        if path.endswith("/rerun"):
+            self._handle_pipeline_rerun(_between(path, "/api/pipelines/", "/rerun"))
+        elif path.endswith("/cancel"):
+            self._handle_pipeline_cancel(_between(path, "/api/pipelines/", "/cancel"))
+        elif path.endswith("/remove"):
+            self._handle_pipeline_remove(_between(path, "/api/pipelines/", "/remove"))
+        else:
+            return False
+        return True
+
+    def _post_group_actions(self, path: str) -> bool:
+        if not path.startswith("/api/groups/"):
+            return False
+        if path.endswith("/forget-password"):
+            self._handle_group_forget_password(_between(path, "/api/groups/", "/forget-password"))
+        elif path.endswith("/generate"):
+            self._handle_group_generate(_between(path, "/api/groups/", "/generate"))
+        elif path.endswith("/rerun"):
+            self._handle_group_rerun(_between(path, "/api/groups/", "/rerun"))
+        elif path.endswith("/remove"):
+            self._handle_group_remove(_between(path, "/api/groups/", "/remove"))
+        else:
+            return False
+        return True
+
+    def _read_json_body(self, max_bytes: int = MAX_BODY_BYTES) -> tuple[JsonValue, str | None]:
         length = int(self.headers.get("Content-Length", "0") or 0)
         if length <= 0 or length > max_bytes:
             return None, "missing or oversized request body"
         try:
-            raw = self.rfile.read(length)
-            return json.loads(raw.decode("utf-8")), None
-        except (ValueError, UnicodeDecodeError) as e:
-            return None, f"invalid JSON body: {e}"
+            body_bytes = self.rfile.read(length)
+            return json.loads(body_bytes.decode("utf-8")), None
+        except (ValueError, UnicodeDecodeError) as error:
+            return None, f"invalid JSON body: {error}"
+
+    def _read_json_object(self) -> tuple[JsonObject | None, str | None]:
+        payload, error = self._read_json_body()
+        if error:
+            return None, error
+        if not isinstance(payload, dict):
+            return None, "expected JSON object"
+        return payload, None
 
     def _handle_tests_tree(self) -> None:
         if not TESTS_DIR or not os.path.isdir(TESTS_DIR):
-            # Deliberately minimal: do NOT leak the configured path, the
-            # candidate paths the SPA searched, or env-var hints to the
-            # client. Anyone with shell / log access on the server can read
-            # the resolved TESTS_DIR + _TESTS_DIR_CANDIDATES; the browser
-            # gets nothing actionable about server-side layout.
+            # Deliberately minimal: do NOT leak the configured path.
             self._send_json(503, {"error": "tests browser unavailable"})
             return
         tree = _build_tests_tree(TESTS_DIR)
-        # Send just the basename + tree; the absolute path is deliberately
-        # not echoed back to the client.
         self._send_json(200, {"root": os.path.basename(TESTS_DIR.rstrip("/")) or "tests",
                               "tree": tree})
 
     def _handle_tests_file(self) -> None:
-        # Parse ?path=... from the query string.
-        qs = parse_qs(urlsplit(self.path).query)
-        rel = (qs.get("path") or [""])[0]
+        query_params = parse_qs(urlsplit(self.path).query)
+        rel = (query_params.get("path") or [""])[0]
         abs_path = _safe_test_path(rel)
         if not abs_path or not os.path.isfile(abs_path):
             self._send_json(404, {"error": "file not found"})
             return
-        # Refuse binaries / huge files outright -- the code view can't render them.
         suffix = os.path.splitext(abs_path)[1].lower()
         if suffix in _TESTS_BINARY_SUFFIXES:
             self._send_json(415, {"error": f"binary file type {suffix} is not viewable",
@@ -7734,44 +7779,35 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         try:
             with open(abs_path, encoding="utf-8", errors="replace") as source_file:
                 content = source_file.read()
-        except OSError as e:
-            self._send_json(500, {"error": f"read failed: {e}"})
+        except OSError as error:
+            self._send_json(500, {"error": f"read failed: {error}"})
             return
         self._send_json(200, {"path": rel, "size": size, "content": content,
                               "suffix": suffix.lstrip(".")})
 
     def _handle_pipeline_create(self) -> None:
-        payload, err = self._read_json_body()
-        if err:
-            self._bad_request(err)
+        payload, error = self._read_json_object()
+        if payload is None:
+            self._bad_request(error or "expected JSON object")
             return
-        if not isinstance(payload, dict):
-            self._bad_request("expected JSON object")
-            return
-        try:
-            iterations = max(1, min(50, int(payload.get("iterations", 1))))
-        except (TypeError, ValueError):
-            iterations = 1
-        # A multi-iteration burst becomes one report-package group; iterations
-        # share a stable group_id + group_name. Single runs stay ungrouped.
-        group_id = group_name = None
+        iterations = max(1, min(MAX_ITERATIONS, coerce_int(payload.get("iterations", 1), 1)))
+        group_id: str | None = None
+        group_name: str | None = None
         if iterations > 1:
             group_id = _new_group_id()
-            group_name = ((payload.get("name") or "").strip()
+            group_name = (text_field(payload, "name").strip()
                           or f"group-{datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')}")
-        records = []
-        for i in range(iterations):
-            rec = _create_pipeline(payload, iteration_index=i + 1, iteration_count=iterations,
-                                   group_id=group_id, group_name=group_name, persist=False)
-            records.append(rec)
+        records = [
+            _create_pipeline(payload, iteration_index=index + 1, iteration_count=iterations,
+                             group_id=group_id, group_name=group_name, persist=False)
+            for index in range(iterations)
+        ]
         with _pipelines_lock():
             pipelines = _load_pipelines()
             pipelines.extend(records)
             _save_pipelines(pipelines)
-        if group_id:
+        if group_id and group_name:
             _create_group_record(group_id, group_name, records)
-        # `now` jobs are now `queued`; the single-slot dispatcher starts the next
-        # one when the slot is free. Nudge it so a free slot fills immediately.
         _ensure_pipeline_scheduler()
         _dispatch_tick()
         self._send_json(200, {"pipelines": records, "count": len(records),
@@ -7780,188 +7816,145 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
     def _handle_pipeline_cleanup(self) -> None:
         """Remove terminal pipelines (default: failed). Body may set
         {"statuses": ["failed", "finished"]}; running/queued are never touched."""
-        payload, _err = self._read_json_body()
-        statuses = ("failed",)
+        payload, _error = self._read_json_body()
+        statuses: tuple[str, ...] = ("failed",)
         if isinstance(payload, dict) and isinstance(payload.get("statuses"), list):
-            statuses = tuple(payload["statuses"])
-        result = _cleanup_pipelines(statuses)
-        self._send_json(200, result)
+            statuses = tuple(string_list(payload["statuses"]))
+        self._send_json(200, _cleanup_pipelines(statuses))
 
-    def _handle_pipeline_rerun(self, pid: str):
+    def _handle_pipeline_rerun(self, pid: str) -> None:
         """Re-run a finished/failed pipeline with the same configuration:
         build a fresh run config from the original record and create a new
         pipeline, which is appended to the **end of the queue** (FIFO) and run
         by the single-slot dispatcher. The original record is left untouched."""
         pid = (pid or "").strip()
-        src = None
-        for p in _load_pipelines():
-            if p.get("id") == pid:
-                src = p
-                break
-        if src is None:
+        source = next((pipeline for pipeline in _load_pipelines() if pipeline.get("id") == pid), None)
+        if source is None:
             self._send_json(404, {"error": f"pipeline {pid!r} not found"})
             return
-        cfg = {
+        cfg: JsonObject = {
             "kind":     "now",
-            "name":     src.get("name") or "",
-            "env":      src.get("env") or "prod",
-            "parallel": src.get("parallel") or 2,
-            "feature":  src.get("feature") or "",
-            "tests":    src.get("tests") or "",
-            # Preserve the original run's watchdog budget (seconds -> minutes;
-            # blank falls back to the default inside _clamp_max_runtime_sec).
-            "max_runtime_min": (src.get("max_runtime_sec") or MAX_RUNTIME_SEC) // 60,
-            "scenario_retry":  src.get("scenario_retry") or SCENARIO_RETRY_DEFAULT,
+            "name":     text_field(source, "name"),
+            "env":      text_field(source, "env") or "prod",
+            "parallel": int_field(source, "parallel") or DEFAULT_PARALLEL,
+            "feature":  text_field(source, "feature"),
+            "tests":    text_field(source, "tests"),
+            "max_runtime_min": (int_field(source, "max_runtime_sec") or MAX_RUNTIME_SEC) // SECONDS_PER_MINUTE,
+            "scenario_retry":  int_field(source, "scenario_retry") or SCENARIO_RETRY_DEFAULT,
         }
         rec = _create_pipeline(cfg)
         _ensure_pipeline_scheduler()
         _dispatch_tick()
         self._send_json(200, {"pipeline": rec, "rerun_of": pid})
 
-    def _handle_pipeline_logs(self, pid: str):
-        if not pid or not all(c.isalnum() or c in "-_" for c in pid):
-            self._send_json(404, {"error": "not found"})
+    def _handle_pipeline_logs(self, pid: str) -> None:
+        if not _is_safe_id(pid):
+            self._json_not_found()
             return
-        pipelines = _load_pipelines()
-        for p in pipelines:
-            if p.get("id") == pid:
-                # Full record minus the (potentially huge) logs list as a
-                # separate field, so the UI can render a config strip
-                # alongside the log tail without two round-trips.
-                self._send_json(200, {
-                    "id":              pid,
-                    "name":            p.get("name"),
-                    "status":          p.get("status"),
-                    "kind":            p.get("kind"),
-                    "env":             p.get("env"),
-                    "parallel":        p.get("parallel"),
-                    "feature":         p.get("feature"),
-                    "tests":           p.get("tests"),
-                    "max_runtime_sec": p.get("max_runtime_sec"),
-                    "scenario_retry":  p.get("scenario_retry"),
-                    "scenario_count":  p.get("scenario_count"),
-                    "scenario_total":  p.get("scenario_total"),
-                    "est_runtime_sec": p.get("est_runtime_sec"),
-                    "progress":        p.get("progress"),
-                    "created_at":      p.get("created_at"),
-                    "scheduled_for":   p.get("scheduled_for"),
-                    "started_at":      p.get("started_at"),
-                    "finished_at":     p.get("finished_at"),
-                    "rp_url":          p.get("rp_url"),
-                    "group_id":        p.get("group_id"),
-                    "group_name":      p.get("group_name"),
-                    "iteration_index": p.get("iteration_index"),
-                    "iteration_count": p.get("iteration_count"),
-                    "logs":            p.get("logs") or [],
-                })
+        for pipeline in _load_pipelines():
+            if pipeline.get("id") == pid:
+                view: JsonObject = {"id": pid}
+                for view_key in PIPELINE_LOG_VIEW_KEYS:
+                    view[view_key] = pipeline.get(view_key)
+                view["logs"] = pipeline.get("logs") or []
+                self._send_json(200, view)
                 return
-        self._send_json(404, {"error": "not found"})
+        self._json_not_found()
 
     # ------------------------------------------------------------------ #
     # Iteration groups
     # ------------------------------------------------------------------ #
-    def _handle_group_detail(self, gid: str):
+    def _handle_group_detail(self, gid: str) -> None:
         gid = (gid or "").strip()
-        if not gid or not all(c.isalnum() or c in "-_" for c in gid):
-            self._send_json(404, {"error": "not found"})
+        if not _is_safe_id(gid):
+            self._json_not_found()
             return
         with _pipelines_lock():
-            groups = _load_groups()
-            g = groups.get(gid)
+            group = _load_groups().get(gid)
             pipelines = _load_pipelines()
-        if not g:
-            self._send_json(404, {"error": "not found"})
+        if not group:
+            self._json_not_found()
             return
-        members = [p for p in pipelines if p.get("group_id") == gid]
-        members.sort(key=lambda p: p.get("iteration_index") or 0)
+        members = sorted((pipeline for pipeline in pipelines if pipeline.get("group_id") == gid),
+                         key=lambda member: int_field(member, "iteration_index"))
 
-        status_counts, member_views = {}, []
-        scen_done = scen_total = 0
-        eta_sec, any_eta = 0, False
-        for m in members:
-            st = m.get("status")
-            status_counts[st] = status_counts.get(st, 0) + 1
-            prog = m.get("progress") or {}
-            scen_done += int(prog.get("done") or 0)
-            # Prefer the live/actual total from progress (accurate once a run has
-            # started or finished -- and correct for Tests-filtered runs); fall
-            # back to the pre-run @perf estimate only before a run produces any.
-            scen_total += int(prog.get("total") or m.get("scenario_count") or 0)
-            # Single-slot sequential model: the running iteration contributes its
-            # live ETA; not-yet-started iterations contribute their full estimate.
-            if st == "running":
-                eta_sec += int(prog.get("eta_sec") or m.get("est_runtime_sec") or 0); any_eta = True
-            elif st in ("queued", "scheduled"):
-                eta_sec += int(m.get("est_runtime_sec") or 0); any_eta = True
-            member_views.append({
-                "id": m.get("id"), "name": m.get("name"),
-                "iteration_index": m.get("iteration_index"),
-                "status": st, "rp_url": m.get("rp_url"),
-                "scenario_count": m.get("scenario_count"), "progress": prog,
-                # per-iteration config + timing for the iterations panel
-                "env": m.get("env"), "parallel": m.get("parallel"),
-                "scenario_retry": m.get("scenario_retry"),
-                "max_runtime_sec": m.get("max_runtime_sec"),
-                "est_runtime_sec": m.get("est_runtime_sec"),
-                "feature": m.get("feature"), "tests": m.get("tests"),
-                "started_at": m.get("started_at"), "finished_at": m.get("finished_at"),
-            })
-        total_iters = len(members)
-        done_iters = sum(status_counts.get(s, 0) for s in ("finished", "failed", "cancelled"))
-        pct = (round(scen_done / scen_total * 100) if scen_total
-               else (round(done_iters / total_iters * 100) if total_iters else 0))
-        win_start, win_end = _iter_run_window(members)
-        report = g.get("report") or None
+        status_counts: dict[str, int] = {}
+        member_views: list[JsonValue] = []
+        scenarios_done = scenarios_total = 0
+        eta_sec = 0
+        any_eta = False
+        for member in members:
+            status = text_field(member, "status")
+            status_counts[status] = status_counts.get(status, 0) + 1
+            progress = object_field(member, "progress")
+            scenarios_done += coerce_int(progress.get("done"), 0)
+            # Prefer the live/actual total from progress; fall back to the
+            # pre-run @perf estimate only before a run produces any.
+            scenarios_total += coerce_int(progress.get("total") or member.get("scenario_count"), 0)
+            if status == "running":
+                eta_sec += coerce_int(progress.get("eta_sec") or member.get("est_runtime_sec"), 0)
+                any_eta = True
+            elif status in ("queued", "scheduled"):
+                eta_sec += coerce_int(member.get("est_runtime_sec"), 0)
+                any_eta = True
+            member_view: JsonObject = {"id": member.get("id"), "name": member.get("name"), "progress": progress}
+            for view_key in MEMBER_VIEW_KEYS:
+                member_view[view_key] = member.get(view_key)
+            member_views.append(member_view)
+        total_iterations = len(members)
+        done_iterations = sum(status_counts.get(status, 0) for status in TERMINAL_STATUSES)
+        if scenarios_total:
+            percent = round(scenarios_done / scenarios_total * PERCENT)
+        else:
+            percent = round(done_iterations / total_iterations * PERCENT) if total_iterations else 0
+        window_start, window_end = _iter_run_window(list(members))
         self._send_json(200, {
-            "id": gid, "name": g.get("name"), "config": g.get("config"),
-            "iteration_count": total_iters, "iterations_done": done_iters,
+            "id": gid, "name": group.get("name"), "config": group.get("config"),
+            "iteration_count": total_iterations, "iterations_done": done_iterations,
             "status_counts": status_counts,
-            "iterations_started_at": win_start, "iterations_finished_at": win_end,
-            "iterations_window": _format_run_window(win_start, win_end),
-            "scenarios_done": scen_done, "scenarios_total": scen_total, "pct": pct,
+            "iterations_started_at": window_start, "iterations_finished_at": window_end,
+            "iterations_window": _format_run_window(window_start, window_end),
+            "scenarios_done": scenarios_done, "scenarios_total": scenarios_total, "pct": percent,
             "eta_sec": (eta_sec if any_eta else None),
-            "all_done": total_iters > 0 and done_iters == total_iters,
+            "all_done": total_iterations > 0 and done_iterations == total_iterations,
             "members": member_views,
-            "report_status": g.get("report_status"),
-            "report": report,
-            "report_error": g.get("report_error"),
+            "report_status": group.get("report_status"),
+            "report": group.get("report") or None,
+            "report_error": group.get("report_error"),
             # one-time password: present only while held in memory (see lifecycle)
             "report_password": _group_report_passwords.get(gid),
         })
 
-    def _handle_group_forget_password(self, gid: str):
+    def _handle_group_forget_password(self, gid: str) -> None:
         """Drop the in-memory one-time report password -- the client calls this
         when leaving the group view, so the password is shown once and destroyed
         on view switch."""
-        gid = (gid or "").strip()
-        _group_report_passwords.pop(gid, None)
+        _group_report_passwords.pop((gid or "").strip(), None)
         self._send_json(200, {"ok": True})
 
-    def _handle_group_generate(self, gid: str):
+    def _handle_group_generate(self, gid: str) -> None:
         """Manual (re)generate: re-arm the group so the dispatcher regenerates
         its report. Only valid once every iteration is terminal. An optional
         body {"databricks_log_dir": "<path>"} regenerates the report WITH those
         Databricks logs folded in (empty/absent -> a plain regenerate)."""
         gid = (gid or "").strip()
-        payload, _err = self._read_json_body()
-        # Validate the group is regeneratable BEFORE materializing any uploads,
-        # so a bad request never leaks a temp dir.
+        payload, _error = self._read_json_body()
         with _pipelines_lock():
-            g = _load_groups().get(gid)
-            if not g:
-                self._send_json(404, {"error": "not found"})
+            group = _load_groups().get(gid)
+            if not group:
+                self._json_not_found()
                 return
-            by_id = {p.get("id"): p for p in _load_pipelines()}
-            members = [m for m in (by_id.get(mid) for mid in g.get("member_ids", [])) if m]
-            if not members or not all(
-                    m.get("status") in ("finished", "failed", "cancelled") for m in members):
+            by_id = {text_field(pipeline, "id"): pipeline for pipeline in _load_pipelines()}
+            members = [by_id[member_id] for member_id in string_list(group.get("member_ids")) if member_id in by_id]
+            if not members or not all(member.get("status") in TERMINAL_STATUSES for member in members):
                 self._send_json(409, {"error": "group still has running/queued iterations"})
                 return
-        # Optional Databricks logs: uploaded files (preferred) or a server path.
         # ``dbx_specified`` tracks whether THIS request supplied logs -- if not, we
         # must PRESERVE any report_dbx_dir already attached (e.g. by the auto-download
         # flow, whose "Generate with these logs" button posts an empty body).
-        dbx_dir, dbx_temp, dbx_specified = None, False, False
+        dbx_dir: str | None = None
+        dbx_temp = False
+        dbx_specified = False
         if isinstance(payload, dict):
             files = payload.get("databricks_files")
             if isinstance(files, list) and files:
@@ -7969,79 +7962,80 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
                 if materialized:
                     dbx_dir, dbx_temp, dbx_specified = materialized, True, True
             if not dbx_specified:
-                d = (payload.get("databricks_log_dir") or "").strip()
-                if d and os.path.isdir(d):
-                    dbx_dir, dbx_specified = os.path.realpath(d), True
-                elif d:
-                    self._send_json(400, {"error": f"Databricks log dir not found: {d}"})
+                requested_dir = text_field(payload, "databricks_log_dir").strip()
+                if requested_dir and os.path.isdir(requested_dir):
+                    dbx_dir, dbx_specified = os.path.realpath(requested_dir), True
+                elif requested_dir:
+                    self._send_json(400, {"error": f"Databricks log dir not found: {requested_dir}"})
                     return
         with _pipelines_lock():
             groups = _load_groups()
-            g = groups.get(gid)
-            if not g:
-                self._send_json(404, {"error": "not found"})
+            group = groups.get(gid)
+            if not group:
+                self._json_not_found()
                 return
-            g["report_status"] = "none"
-            g["report_error"] = None
+            group["report_status"] = "none"
+            group["report_error"] = None
             if dbx_specified:
-                g["report_dbx_dir"] = dbx_dir      # consumed by _run_group_report
-                g["report_dbx_temp"] = dbx_temp     # rmtree'd after generation if True
-            # else: keep the existing report_dbx_dir (auto-download attachment).
+                group["report_dbx_dir"] = dbx_dir      # consumed by _run_group_report
+                group["report_dbx_temp"] = dbx_temp     # rmtree'd after generation if True
             _save_groups(groups)
         _group_report_passwords.pop(gid, None)
         _check_group_completions()
         self._send_json(200, {"ok": True, "report_status": "generating"})
 
-    def _handle_group_rerun(self, gid: str):
+    def _handle_group_rerun(self, gid: str) -> None:
         """Re-run an entire group: enqueue a fresh group with the same config and
         iteration count (a new group_id). The original group is left untouched."""
         gid = (gid or "").strip()
         with _pipelines_lock():
-            g = _load_groups().get(gid)
-        if not g:
-            self._send_json(404, {"error": "not found"})
+            group = _load_groups().get(gid)
+        if not group:
+            self._json_not_found()
             return
-        cfg = dict(g.get("config") or {})
-        run_cfg = {
+        group_config = object_field(group, "config")
+        run_cfg: JsonObject = {
             "kind": "now",
-            "env": cfg.get("env") or "prod",
-            "parallel": cfg.get("parallel") or 2,
-            "feature": cfg.get("feature") or "",
-            "tests": cfg.get("tests") or "",
-            "max_runtime_min": (cfg.get("max_runtime_sec") or MAX_RUNTIME_SEC) // 60,
-            "scenario_retry": cfg.get("scenario_retry") or SCENARIO_RETRY_DEFAULT,
+            "env": text_field(group_config, "env") or "prod",
+            "parallel": int_field(group_config, "parallel") or DEFAULT_PARALLEL,
+            "feature": text_field(group_config, "feature"),
+            "tests": text_field(group_config, "tests"),
+            "max_runtime_min": (int_field(group_config, "max_runtime_sec") or MAX_RUNTIME_SEC) // SECONDS_PER_MINUTE,
+            "scenario_retry": int_field(group_config, "scenario_retry") or SCENARIO_RETRY_DEFAULT,
         }
-        n = max(1, int(g.get("iteration_count") or len(g.get("member_ids") or []) or 1))
-        new_gid = _new_group_id()
-        new_name = g.get("name") or "group"
-        records = [_create_pipeline(run_cfg, iteration_index=i + 1, iteration_count=n,
-                                    group_id=new_gid, group_name=new_name) for i in range(n)]
-        _create_group_record(new_gid, new_name, records)
+        iteration_total = max(1, int_field(group, "iteration_count")
+                              or len(string_list(group.get("member_ids"))) or 1)
+        new_group_id = _new_group_id()
+        new_name = text_field(group, "name") or "group"
+        records = [_create_pipeline(run_cfg, iteration_index=index + 1, iteration_count=iteration_total,
+                                    group_id=new_group_id, group_name=new_name)
+                   for index in range(iteration_total)]
+        _create_group_record(new_group_id, new_name, records)
         _ensure_pipeline_scheduler()
         _dispatch_tick()
-        self._send_json(200, {"group_id": new_gid, "count": len(records)})
+        self._send_json(200, {"group_id": new_group_id, "count": len(records)})
 
-    def _handle_group_remove(self, gid: str):
+    def _handle_group_remove(self, gid: str) -> None:
         """Remove a whole group and all its member pipelines from the list. Refused
         if any member is still running (cancel it first). Drops the group record and
         forgets any in-memory report password."""
         gid = (gid or "").strip()
         with _pipelines_lock():
             groups = _load_groups()
-            g = groups.get(gid)
-            if not g:
-                self._send_json(404, {"error": "not found"})
+            group = groups.get(gid)
+            if not group:
+                self._json_not_found()
                 return
             pipelines = _load_pipelines()
-            member_ids = set(g.get("member_ids") or
-                             [p.get("id") for p in pipelines if p.get("group_id") == gid])
-            running = [p for p in pipelines
-                       if p.get("id") in member_ids and p.get("status") == "running"]
+            member_ids = set(string_list(group.get("member_ids"))
+                             or [text_field(pipeline, "id") for pipeline in pipelines
+                                 if pipeline.get("group_id") == gid])
+            running = [pipeline for pipeline in pipelines
+                       if pipeline.get("id") in member_ids and pipeline.get("status") == "running"]
             if running:
                 self._send_json(409, {"error": "a pipeline in this group is running -- cancel it first"})
                 return
-            keep = [p for p in pipelines if p.get("id") not in member_ids]
-            _save_pipelines(keep)
+            _save_pipelines([pipeline for pipeline in pipelines if pipeline.get("id") not in member_ids])
             del groups[gid]
             _group_report_passwords.pop(gid, None)
             _save_groups(groups)
@@ -8050,240 +8044,230 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
     # ------------------------------------------------------------------ #
     # Databricks job-run log auto-download
     # ------------------------------------------------------------------ #
-    def _dbx_query_env(self):
-        qs = parse_qs(urlparse(self.path).query)
-        return _dbx_env_ok((qs.get("env") or [""])[0]), qs
+    def _dbx_query_env(self) -> tuple[str | None, dict[str, list[str]]]:
+        query_params = parse_qs(urlparse(self.path).query)
+        return _dbx_env_ok((query_params.get("env") or [""])[0]), query_params
 
     def _handle_dbx_auth(self) -> None:
-        env, _ = self._dbx_query_env()
+        env, _query = self._dbx_query_env()
         if not env:
-            self._send_json(400, {"error": "env must be uat or prod"})
+            self._send_json(400, {"error": ENV_REQUIRED_MESSAGE})
             return
         self._send_json(200, {"env": env, **_dbx_check_auth(env)})
 
     def _handle_dbx_jobs(self) -> None:
-        env, qs = self._dbx_query_env()
+        env, query_params = self._dbx_query_env()
         if not env:
-            self._send_json(400, {"error": "env must be uat or prod"})
+            self._send_json(400, {"error": ENV_REQUIRED_MESSAGE})
             return
-        q = (qs.get("q") or [""])[0]
-        start_ms = _iso_to_epoch_ms((qs.get("start") or [""])[0])
-        end_ms = _iso_to_epoch_ms((qs.get("end") or [""])[0])
+        name_query = (query_params.get("q") or [""])[0]
+        start_ms = _iso_to_epoch_ms((query_params.get("start") or [""])[0])
+        end_ms = _iso_to_epoch_ms((query_params.get("end") or [""])[0])
         # ``all=1`` forces the full job list (ignore the test window).
-        force_all = (qs.get("all") or [""])[0] in ("1", "true", "yes")
-        windowed = bool(start_ms and end_ms) and not force_all
+        force_all = (query_params.get("all") or [""])[0] in ("1", "true", "yes")
+        window = (start_ms, end_ms) if start_ms and end_ms and not force_all else None
         try:
-            if windowed:
-                jobs = _dbx_jobs_in_window(env, start_ms, end_ms, q)
+            if window:
+                jobs: list[JsonValue] = [*_dbx_jobs_in_window(env, window[0], window[1], name_query)]
             else:
-                jobs = dbx_list_jobs(env, q)
-        except Exception as exc:
+                jobs = [dict(job) for job in dbx_list_jobs(env, name_query)]
+        except DBX_ERRORS as exc:
             self._send_json(502, {"error": f"{type(exc).__name__}: {exc}"})
             return
         self._send_json(200, {"env": env, "jobs": jobs, "count": len(jobs),
-                              "windowed": windowed})
+                              "windowed": window is not None})
 
     def _handle_dbx_match_run(self) -> None:
-        payload, err = self._read_json_body()
-        if err:
-            self._send_json(400, {"error": err})
+        payload, error = self._read_json_object()
+        if payload is None:
+            self._send_json(400, {"error": error})
             return
-        env = _dbx_env_ok(payload.get("env"))
+        env = _dbx_env_ok(text_field(payload, "env"))
         if not env:
-            self._send_json(400, {"error": "env must be uat or prod"})
+            self._send_json(400, {"error": ENV_REQUIRED_MESSAGE})
             return
-        try:
-            job_id = int(payload.get("job_id"))
-        except Exception:
+        job_id = parse_int(payload.get("job_id"))
+        if job_id is None:
             self._send_json(400, {"error": "job_id required"})
             return
-        start_ms = _iso_to_epoch_ms(payload.get("start"))
-        end_ms = _iso_to_epoch_ms(payload.get("end"))
+        start_ms = _iso_to_epoch_ms(text_field(payload, "start"))
+        end_ms = _iso_to_epoch_ms(text_field(payload, "end"))
         try:
-            runs = _dbx_recent_runs(env, job_id, limit=25)
-        except Exception as exc:
+            runs = _dbx_recent_runs(env, job_id, limit=DBX_RECENT_RUNS_LIMIT)
+        except DBX_ERRORS as exc:
             self._send_json(502, {"error": f"{type(exc).__name__}: {exc}"})
             return
         pick = _dbx_pick_run(runs, start_ms, end_ms)
         view = [{
-            "run_id": str(r["run_id"]),
-            "start": epoch_ms_to_iso(r["start_ms"]),
-            "end": epoch_ms_to_iso(r["end_ms"]),
-            "life": r["life"], "result": r["result"],
-        } for r in runs]
+            "run_id": str(run.run_id),
+            "start": epoch_ms_to_iso(run.start_ms),
+            "end": epoch_ms_to_iso(run.end_ms),
+            "life": run.life, "result": run.result,
+        } for run in runs]
         self._send_json(200, {
             "env": env, "job_id": str(job_id),
-            "matched_run_id": (str(pick["run_id"]) if pick.get("run_id") else None),
-            "match_reason": pick.get("reason"), "match_overlap": pick.get("overlap"),
+            "matched_run_id": (str(pick.run_id) if pick.run_id else None),
+            "match_reason": pick.reason, "match_overlap": pick.overlap,
             "runs": view,
             "test_window": {"start": epoch_ms_to_iso(start_ms), "end": epoch_ms_to_iso(end_ms)},
         })
 
     def _handle_dbx_download_start(self) -> None:
-        payload, err = self._read_json_body()
-        if err:
-            self._send_json(400, {"error": err})
+        payload, error = self._read_json_object()
+        if payload is None:
+            self._send_json(400, {"error": error})
             return
-        env = _dbx_env_ok(payload.get("env"))
+        env = _dbx_env_ok(text_field(payload, "env"))
         if not env:
-            self._send_json(400, {"error": "env must be uat or prod"})
+            self._send_json(400, {"error": ENV_REQUIRED_MESSAGE})
             return
-        try:
-            run_id = int(payload.get("run_id"))
-        except Exception:
+        run_id = parse_int(payload.get("run_id"))
+        if run_id is None:
             self._send_json(400, {"error": "run_id required"})
             return
-        group_id = (payload.get("group_id") or None)
-        token = _start_dbx_download(env, run_id, group_id=group_id)
+        token = _start_dbx_download(env, run_id, group_id=text_field(payload, "group_id") or None)
         self._send_json(200, {"token": token})
 
-    def _handle_dbx_download_status(self, token: str):
+    def _handle_dbx_download_status(self, token: str) -> None:
         token = (token or "").strip()
         with _dbx_dl_lock():
             rec = _dbx_downloads.get(token)
             if not rec:
-                self._send_json(404, {"error": "not found"})
+                self._json_not_found()
                 return
             # Public view: never leak the local tempdir path.
             self._send_json(200, {
                 "token": token, "status": rec["status"], "progress": rec["progress"],
                 "files": rec["files"], "total_bytes": rec["total_bytes"],
-                "clusters": len(rec["clusters"]), "dropped": rec["dropped"],
+                "clusters": len(string_list(rec["clusters"])), "dropped": rec["dropped"],
                 "run_id": str(rec["run_id"]), "error": rec["error"],
                 "has_zip": bool(rec.get("dir")),
             })
 
-    def _handle_dbx_download_zip(self, token: str):
+    def _handle_dbx_download_zip(self, token: str) -> None:
         token = (token or "").strip()
         with _dbx_dl_lock():
             rec = _dbx_downloads.get(token)
-            dl_dir = rec.get("dir") if rec else None
-        if not rec or not dl_dir or not os.path.isdir(dl_dir):
-            self._send(404, "text/plain; charset=utf-8", b"Not found")
+            download_dir = text_field(rec, "dir") if rec else ""
+        if not rec or not download_dir or not os.path.isdir(download_dir):
+            self._not_found()
             return
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            for fname in sorted(os.listdir(dl_dir)):
-                fpath = os.path.join(dl_dir, fname)
-                if os.path.isfile(fpath):
-                    zf.write(fpath, arcname=fname)
-        data = buf.getvalue()
-        self._send(200, "application/zip", data, extra_headers=[
+        archive_buffer = io.BytesIO()
+        with zipfile.ZipFile(archive_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+            for file_name in sorted(os.listdir(download_dir)):
+                file_path = os.path.join(download_dir, file_name)
+                if os.path.isfile(file_path):
+                    archive.write(file_path, arcname=file_name)
+        self._send(200, "application/zip", archive_buffer.getvalue(), extra_headers=[
             ("Content-Disposition", f'attachment; filename="dbx-run-{rec["run_id"]}-logs.zip"')])
 
-    def _handle_pipeline_remove(self, pid: str):
+    def _handle_pipeline_remove(self, pid: str) -> None:
         """Remove a not-yet-running pipeline (queued or scheduled) from the
         queue entirely. Running jobs must be killed instead; terminal jobs use
         cleanup. Prunes group membership and drops emptied groups."""
         pid = (pid or "").strip()
-        if not pid or not all(c.isalnum() or c in "-_" for c in pid):
-            self._send_json(404, {"error": "not found"})
+        if not _is_safe_id(pid):
+            self._json_not_found()
             return
         with _pipelines_lock():
             pipelines = _load_pipelines()
-            target = next((p for p in pipelines if p.get("id") == pid), None)
+            target = next((pipeline for pipeline in pipelines if pipeline.get("id") == pid), None)
             if not target:
-                self._send_json(404, {"error": "not found"})
+                self._json_not_found()
                 return
             if target.get("status") == "running":
                 self._send_json(409, {"error": "pipeline is running -- kill it instead"})
                 return
-            keep = [p for p in pipelines if p.get("id") != pid]
+            keep = [pipeline for pipeline in pipelines if pipeline.get("id") != pid]
             _save_pipelines(keep)
-            live = {p.get("id") for p in keep}
+            live_ids = {pipeline.get("id") for pipeline in keep}
             groups = _load_groups()
             changed = False
-            for gid in list(groups.keys()):
-                mids = [m for m in groups[gid].get("member_ids", []) if m in live]
-                if not mids:
-                    del groups[gid]
-                    _group_report_passwords.pop(gid, None)
+            for group_id in list(groups):
+                member_ids = string_list(groups[group_id].get("member_ids"))
+                live_members = [member_id for member_id in member_ids if member_id in live_ids]
+                if not live_members:
+                    del groups[group_id]
+                    _group_report_passwords.pop(group_id, None)
                     changed = True
-                elif len(mids) != len(groups[gid].get("member_ids", [])):
-                    groups[gid]["member_ids"] = mids
+                elif len(live_members) != len(member_ids):
+                    groups[group_id]["member_ids"] = list(live_members)
                     changed = True
             if changed:
                 _save_groups(groups)
         self._send_json(200, {"ok": True})
 
-    def _handle_pipeline_cancel(self, pid: str):
+    def _handle_pipeline_cancel(self, pid: str) -> None:
         """Cancel a running pipeline: stop its container. The runner sees the
         container exit and -- because we flag it here -- records it as
         `cancelled` (not `failed`)."""
         pid = (pid or "").strip()
-        if not pid or not all(c.isalnum() or c in "-_" for c in pid):
-            self._send_json(404, {"error": "not found"})
+        if not _is_safe_id(pid):
+            self._json_not_found()
             return
         with _pipelines_lock():
-            p = next((x for x in _load_pipelines() if x.get("id") == pid), None)
-        if not p:
-            self._send_json(404, {"error": "not found"})
+            target = next((pipeline for pipeline in _load_pipelines() if pipeline.get("id") == pid), None)
+        if not target:
+            self._json_not_found()
             return
-        if p.get("status") != "running":
+        if target.get("status") != "running":
             self._send_json(409, {"error": "pipeline is not running"})
             return
         _cancel_requested.add(pid)   # read by the runner's terminal path
         container = f"dokimos-{pid}"
-        try:
-            subprocess.run(_docker_run_argv("kill", container),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        except Exception:
-            pass
+        with contextlib.suppress(*RUNNER_ERRORS):
+            subprocess.run(_docker_run_argv("kill", container), check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=DOCKER_CANCEL_TIMEOUT_SEC)
         _append_pipeline_log(
             pid, f"[{_now_iso()}] CANCEL requested by operator -- stopping container "
                  f"{container}; the run will be marked cancelled.")
         self._send_json(200, {"ok": True})
 
     def _handle_generate(self) -> None:
-        payload, err = self._read_json_body()
-        if err:
-            self._bad_request(err)
+        payload, error = self._read_json_object()
+        if payload is None:
+            self._bad_request(error or "expected JSON object")
             return
-        urls = payload.get("urls") if isinstance(payload, dict) else None
-        if not isinstance(urls, list) or not urls:
+        requested = payload.get("urls")
+        if not isinstance(requested, list) or not requested:
             self._bad_request("expected non-empty 'urls' array")
             return
         # Flatten + dedupe: each element may itself be a comma-separated
-        # list, matching the CLI form (and the SPA tip on the New tab). We
-        # preserve user-supplied order, drop empty fragments, and trim.
-        flat: list[str] = []
-        seen: set[str] = set()
-        for raw in urls:
-            if not isinstance(raw, str):
-                continue
-            for part in raw.split(","):
-                u = part.strip()
-                if u and u not in seen:
-                    seen.add(u)
-                    flat.append(u)
-        if not flat:
+        # list, matching the CLI form. Preserve order, drop empties, trim.
+        urls = list(dict.fromkeys(
+            fragment.strip()
+            for element in string_list(requested)
+            for fragment in element.split(",")
+            if fragment.strip()
+        ))
+        if not urls:
             self._bad_request("all URLs were empty")
             return
-        urls = flat
 
-        payload_key = payload.get("payload_key") if isinstance(payload, dict) else None
-        databricks_files = payload.get("databricks_files") if isinstance(payload, dict) else None
-
-        dbx_dir = _materialize_databricks_uploads(databricks_files or [])
+        payload_key = text_field(payload, "payload_key") or None
+        uploads = payload.get("databricks_files")
+        dbx_dir = _materialize_databricks_uploads(uploads if isinstance(uploads, list) else [])
         try:
-            try:
-                entry = _run_generation(urls, payload_key=payload_key, databricks_log_dir=dbx_dir)
-            except ValueError as error:
-                self._bad_request(str(error))
-                return
-            except urllib.error.URLError as error:
-                self._server_error(f"upstream fetch failed: {error}")
-                return
-            except RuntimeError as error:
-                self._bad_request(str(error))
-                return
-            except Exception as error:
-                self._server_error(f"{type(error).__name__}: {error}")
-                return
-            self._send_json(200, entry)
+            status, response = self._generation_response(urls, payload_key, dbx_dir)
         finally:
             if dbx_dir:
                 shutil.rmtree(dbx_dir, ignore_errors=True)
+        self._send_json(status, response)
+
+    @staticmethod
+    def _generation_response(urls: list[str], payload_key: str | None,
+                             dbx_dir: str | None) -> tuple[int, JsonObject]:
+        try:
+            return 200, _run_generation(urls, payload_key=payload_key, databricks_log_dir=dbx_dir)
+        except ValueError as failure:
+            return 400, {"error": str(failure)}
+        except urllib.error.URLError as failure:
+            return 500, {"error": f"upstream fetch failed: {failure}"}
+        except RuntimeError as failure:
+            return 400, {"error": str(failure)}
+        except GENERATION_ERRORS as failure:
+            return 500, {"error": f"{type(failure).__name__}: {failure}"}
 
 
 class _ThreadingTcpServer(socketserver.ThreadingMixIn, socketserver.TCPServer):

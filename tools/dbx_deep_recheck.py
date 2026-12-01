@@ -70,7 +70,7 @@ def main() -> None:
                 _save(summary_rows)
                 continue
             download = spa.dbx_download_run_logs(ENV, picked["run_id"])
-            log_dir = download.get("dir")
+            log_dir = download.directory
             if not log_dir:
                 survey_row["status"] = "empty download"
                 _save(summary_rows)
@@ -82,7 +82,7 @@ def main() -> None:
             survey_row.update({
                 "run_id": str(picked["run_id"]),
                 "run_window": f'{spa.epoch_ms_to_iso(picked["start_ms"])} -> {spa.epoch_ms_to_iso(picked.get("end_ms"))}',
-                "bytes": download.get("total_bytes", 0), "files": len(download.get("files") or []),
+                "bytes": download.total_bytes, "files": len(download.files),
                 "events": len(ev),
                 "business_events": sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS)),
                 "phase_events": sum(1 for e in ev if e.level == "PHASE"),

@@ -88,7 +88,7 @@ def main() -> None:
             survey_row["run_id"] = str(picked["run_id"])
             survey_row["run_window"] = f'{spa.epoch_ms_to_iso(picked["start_ms"])} -> {spa.epoch_ms_to_iso(picked.get("end_ms"))}'
             download = spa.dbx_download_run_logs(ENV, picked["run_id"])
-            log_dir = download.get("dir")
+            log_dir = download.directory
             if not log_dir:
                 survey_row["status"] = "empty download"
                 survey_rows.append(survey_row)
@@ -97,8 +97,8 @@ def main() -> None:
             dest = os.path.join(OUT, name)
             shutil.rmtree(dest, ignore_errors=True)
             shutil.move(log_dir, dest)
-            survey_row["bytes"] = download.get("total_bytes", 0)
-            survey_row["files"] = len(download.get("files") or [])
+            survey_row["bytes"] = download.total_bytes
+            survey_row["files"] = len(download.files)
             ev = fetch_databricks_logs(dest)
             survey_row["events"] = len(ev)
             survey_row["business_events"] = sum(1 for log_event in ev if log_event.level != "PHASE" and log_event.logger.startswith(BUSINESS))

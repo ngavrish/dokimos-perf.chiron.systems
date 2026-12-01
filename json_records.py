@@ -44,3 +44,17 @@ def object_map(value: JsonValue) -> dict[str, JsonObject]:
 
 def string_list(value: JsonValue) -> list[str]:
     return [element for element in value if isinstance(element, str)] if isinstance(value, list) else []
+
+
+def parse_int(value: JsonValue) -> int | None:
+    if isinstance(value, (str, int, float)):
+        try:
+            return int(value)
+        except (ValueError, OverflowError):
+            return None
+    return None
+
+
+def coerce_int(value: JsonValue, default: int) -> int:
+    parsed = parse_int(value)
+    return default if parsed is None else parsed
