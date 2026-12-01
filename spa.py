@@ -447,10 +447,10 @@ def _clamp_scenario_retry(raw_retry: JsonValue) -> int:
     if not isinstance(raw_retry, (str, int, float)):
         return SCENARIO_RETRY_DEFAULT
     try:
-        n = int(raw_retry)
+        attempts = int(raw_retry)
     except ValueError:
         return SCENARIO_RETRY_DEFAULT
-    return max(1, min(SCENARIO_RETRY_CEILING, n))
+    return max(1, min(SCENARIO_RETRY_CEILING, attempts))
 
 
 def _clamp_max_runtime_sec(min_val: JsonValue) -> int:
@@ -2085,7 +2085,7 @@ def _discover_environments() -> list[str]:
     # never discovers it. .envrc is team-managed and must not be edited, so we
     # surface uat here. prod stays offered so the default works on a sparse .envrc.
     known_envs.update({"prod", "uat"})
-    return [e for e in canonical_order if e in known_envs]
+    return [env_name for env_name in canonical_order if env_name in known_envs]
 
 
 @dataclass
@@ -7812,7 +7812,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         if source is None:
             self._send_json(404, {"error": f"pipeline {pid!r} not found"})
             return
-        cfg: JsonObject = {
+        rerun_config: JsonObject = {
             "kind":     "now",
             "name":     text_field(source, "name"),
             "env":      text_field(source, "env") or "prod",
@@ -7822,7 +7822,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             "max_runtime_min": (int_field(source, "max_runtime_sec") or MAX_RUNTIME_SEC) // SECONDS_PER_MINUTE,
             "scenario_retry":  int_field(source, "scenario_retry") or SCENARIO_RETRY_DEFAULT,
         }
-        rec = _create_pipeline(cfg)
+        rec = _create_pipeline(rerun_config)
         _ensure_pipeline_scheduler()
         _dispatch_tick()
         self._send_json(200, {"pipeline": rec, "rerun_of": pid})
