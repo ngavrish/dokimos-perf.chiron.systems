@@ -2044,8 +2044,8 @@ def _discover_environments() -> list:
             envrc_text = envrc_file.read()
     except OSError:
         return ["prod"]
-    for m in pat.finditer(envrc_text):
-        var = m.group(1).lower()
+    for envrc_match in pat.finditer(envrc_text):
+        var = envrc_match.group(1).lower()
         for env in canonical_order:
             if var.endswith("_" + env):
                 found.add(env)
@@ -2716,15 +2716,15 @@ def _parse_envrc(path: str) -> dict:
             for source_line in source_file:
                 if source_line.lstrip().startswith("#"):
                     continue
-                m = pat.match(source_line)
-                if not m or m.group(1) not in _RP_ENVRC_KEYS:
+                line_match = pat.match(source_line)
+                if not line_match or line_match.group(1) not in _RP_ENVRC_KEYS:
                     continue
-                v = m.group(2)
+                v = line_match.group(2)
                 if v[:1] in ("\"", "'") and v[-1:] == v[:1]:
                     v = v[1:-1]
                 if "$(" in v or "`" in v or v.startswith("$"):
                     continue
-                out[m.group(1)] = v
+                out[line_match.group(1)] = v
     except OSError:
         return {}
     return out
@@ -2904,16 +2904,16 @@ def dbx_list_jobs(env: str, name_query: str = "") -> list:
         client = dbx_client(env)
         jobs = []
         for job_entry in client.jobs.list(limit=100):
-            name = (job_entry.settings.name if job_entry.settings else None) or str(job_entry.job_id)
-            jobs.append({"job_id": str(job_entry.job_id), "name": name})
+            job_name = (job_entry.settings.name if job_entry.settings else None) or str(job_entry.job_id)
+            jobs.append({"job_id": str(job_entry.job_id), "name": job_name})
         jobs.sort(key=lambda x: x["name"].lower())
         _dbx_jobs_cache[env] = (now, jobs)
         cached = _dbx_jobs_cache[env]
-    items = cached[1]
+    job_list = cached[1]
     if name_query:
         lowered_query = name_query.lower()
-        items = [job_entry for job_entry in items if lowered_query in job_entry["name"].lower()]
-    return items
+        job_list = [job_entry for job_entry in job_list if lowered_query in job_entry["name"].lower()]
+    return job_list
 
 
 _DBX_WINDOW_LOOKBACK_MS = 12 * 60 * 60 * 1000   # how far before the window to scan for long runs
@@ -3087,16 +3087,16 @@ def dbx_run_targets(client, run_id: int) -> list:
 
     # Log destinations declared by the run's job_clusters (by key).
     jc_dest = {}
-    for jc in (run_detail.job_clusters or []):
-        if jc.new_cluster:
-            d = _dbx_log_dest(jc.new_cluster.cluster_log_conf)
+    for job_cluster in (run_detail.job_clusters or []):
+        if job_cluster.new_cluster:
+            d = _dbx_log_dest(job_cluster.new_cluster.cluster_log_conf)
             if d:
-                jc_dest[jc.job_cluster_key] = d
+                jc_dest[job_cluster.job_cluster_key] = d
     bases = set(_DBX_DEFAULT_LOG_BASES) | set(jc_dest.values())
 
     seen, targets = set(), []
-    for t in (run_detail.tasks or []):
-        ci = t.cluster_instance
+    for run_task in (run_detail.tasks or []):
+        ci = run_task.cluster_instance
         cid = ci.cluster_id if ci else None
         if not cid or cid in seen:
             continue
@@ -3104,10 +3104,10 @@ def dbx_run_targets(client, run_id: int) -> list:
 
         # 1) the run's own spec (task new_cluster, then its job_cluster)
         dest = None
-        if t.new_cluster:
-            dest = _dbx_log_dest(t.new_cluster.cluster_log_conf)
-        if not dest and t.job_cluster_key:
-            dest = jc_dest.get(t.job_cluster_key)
+        if run_task.new_cluster:
+            dest = _dbx_log_dest(run_task.new_cluster.cluster_log_conf)
+        if not dest and run_task.job_cluster_key:
+            dest = jc_dest.get(run_task.job_cluster_key)
         # 2) the live cluster record (works for all-purpose / recent clusters)
         if not dest:
             try:
