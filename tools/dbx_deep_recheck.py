@@ -3,15 +3,22 @@
 deeper run history (up to LIMIT runs) for the most recent run that actually has
 driver logs, download + parse it. Updates reports/_dbx_survey/summary.json in
 place. Read-only against Databricks (never triggers a run)."""
+from __future__ import annotations
+
+import itertools
 import json
 import os
 import shutil
 import sys
 from collections import Counter
+from typing import TYPE_CHECKING, TypedDict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import spa
 from databricks_logs import fetch_databricks_logs
+
+if TYPE_CHECKING:
+    from databricks.sdk import WorkspaceClient
 
 ENV = "prod"
 LIMIT = int(sys.argv[1]) if len(sys.argv) > 1 else 80
@@ -20,12 +27,20 @@ SUMMARY = os.path.join(OUT, "summary.json")
 BUSINESS = ("OlapIngestTaskDatabricks", "DbAccessor", "DatabricksAccessor",
             "DataIngestDatabricks", "JdbcManager", "pipeline_drain", "optimize_table")
 
-def log(m): print(m, flush=True)
 
-def deep_pick(w, job_id):
+class PickedRun(TypedDict):
+    run_id: int
+    start_ms: int
+    end_ms: int | None
+
+
+def log(message: str) -> None:
+    print(message, flush=True)
+
+
+def deep_pick(w: WorkspaceClient, job_id: int) -> PickedRun | None:
     """Most recent run (scanning up to LIMIT, via the auto-paginating iterator
     since the API caps per-page limit at 25) that has a log-bearing cluster."""
-    import itertools
     gen = w.jobs.list_runs(job_id=job_id, expand_tasks=False)
     for br in itertools.islice(gen, LIMIT):
         rid = br.run_id
@@ -34,12 +49,14 @@ def deep_pick(w, job_id):
         try:
             if spa.dbx_run_targets(w, rid):
                 return {"run_id": rid, "start_ms": br.start_time, "end_ms": br.end_time or None}
-        except Exception:
+        except OSError:
             continue
     return None
 
-def main():
-    rows = json.load(open(SUMMARY))
+
+def main() -> None:
+    with open(SUMMARY) as summary_file:
+        rows = json.load(summary_file)
     w = spa.dbx_client(ENV)
     todo = [r for r in rows if r["status"] != "ok"]
     log(f"deep re-check of {len(todo)} non-ok jobs, scanning up to {LIMIT} runs each")
@@ -50,11 +67,14 @@ def main():
             r = deep_pick(w, jid)
             if not r:
                 row["status"] = f"no log-bearing run in last {LIMIT}"
-                _save(rows); continue
+                _save(rows)
+                continue
             res = spa.dbx_download_run_logs(ENV, r["run_id"])
             d = res.get("dir")
             if not d:
-                row["status"] = "empty download"; _save(rows); continue
+                row["status"] = "empty download"
+                _save(rows)
+                continue
             dest = os.path.join(OUT, name)
             shutil.rmtree(dest, ignore_errors=True)
             shutil.move(d, dest)
@@ -71,14 +91,17 @@ def main():
             })
             log(f"    FOUND: {row['bytes']//1024} KB, {row['events']} events, "
                 f"business={row['business_events']} phase={row['phase_events']} run {r['run_id']}")
-        except Exception as exc:
+        except (OSError, ValueError, KeyError) as exc:
             row["status"] = f"ERROR: {type(exc).__name__}: {exc}"
             log(f"    {row['status']}")
         _save(rows)
     log("DEEP RE-CHECK DONE")
 
-def _save(rows):
-    json.dump(rows, open(SUMMARY, "w"), indent=2)
+
+def _save(rows: list[dict[str, object]]) -> None:
+    with open(SUMMARY, "w") as summary_file:
+        json.dump(rows, summary_file, indent=2)
+
 
 if __name__ == "__main__":
     main()
