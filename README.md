@@ -471,3 +471,13 @@ serve_spa(port=9999)
 `main()` is the CLI entrypoint and is the same function `python -m
 rp_perf_report "<urls>"` calls. `serve_spa()` is what `python -m
 rp_perf_report` (no args) calls.
+
+## Lint
+
+One script, `tools/ci_lint.sh`, runs in CI (`.github/workflows/lint.yml`) and in the committed `.githooks/pre-push`; a push is refused for exactly what CI would fail, and there is no skip variable.
+
+    pip install -r tools/lint-requirements.txt
+    sh tools/hooks-install.sh        # sets core.hooksPath to .githooks, once per clone
+    bash tools/ci_lint.sh
+
+It runs ruff (`select = ["ALL"]` minus formatting and taste, see `pyproject.toml`) and strict mypy under a ratchet: `lint-baseline.json` records the findings per rule, the run fails if any count grows, and fails when one falls until `python3 tools/lint.py --baseline` records it. Debt can be paid, never taken on. `tools/comment_lint.py` refuses new comment lines and `tools/naming_lint.py` refuses vague names and non-English output in added lines.

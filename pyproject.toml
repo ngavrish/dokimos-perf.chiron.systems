@@ -36,3 +36,33 @@ package-dir = {"rp_perf_report" = "."}
 # non-editable installs both serve them through /assets/<file>.
 [tool.setuptools.package-data]
 rp_perf_report = ["assets/*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+extend-exclude = [".venv", "venv", "node_modules", "build", "dist", "*_pb2.py", "*_pb2_grpc.py"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "D", "ANN", "COM", "Q", "E501",
+    "TD", "FIX", "CPY", "ERA",
+    "EM", "TRY003",
+    "PTH",
+    "T20",
+    "DTZ", "INP",
+    "N8",
+    "S603", "S607",
+    "PLR0913", "PLR0912", "PLR0915", "C901",
+]
+
+[tool.mypy]
+strict = true
+explicit_package_bases = true
+mypy_path = "."
+ignore_missing_imports = true
+follow_imports = "silent"
+no_error_summary = true
+color_output = false
+exclude = ["^__init__\\.py$", "^__main__\\.py$"]
+files = ["analyze_rp_timings.py", "analyze_rp_timings_with_dd.py", "analyzer.py", "databricks_logs.py", "resource_metrics.py", "spa.py", "tools"]
