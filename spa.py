@@ -1619,8 +1619,8 @@ def _load_pipelines() -> list:
         return []
     try:
         with open(PIPELINES_FILE, encoding="utf-8") as pipelines_file:
-            data = json.load(pipelines_file)
-        return data if isinstance(data, list) else []
+            pipelines_json = json.load(pipelines_file)
+        return pipelines_json if isinstance(pipelines_json, list) else []
     except (OSError, ValueError) as exc:
         bak = PIPELINES_FILE + ".bak"
         corrupt = (
@@ -1638,13 +1638,13 @@ def _load_pipelines() -> list:
         if os.path.isfile(bak):
             try:
                 with open(bak, encoding="utf-8") as pipelines_file:
-                    data = json.load(pipelines_file)
-                if isinstance(data, list):
+                    pipelines_json = json.load(pipelines_file)
+                if isinstance(pipelines_json, list):
                     print(
-                        f"WARN: restored {len(data)} pipeline(s) from {bak}",
+                        f"WARN: restored {len(pipelines_json)} pipeline(s) from {bak}",
                         file=sys.stderr,
                     )
-                    return data
+                    return pipelines_json
             except (OSError, ValueError):
                 pass
         return []
@@ -1691,8 +1691,8 @@ def _load_groups() -> dict:
         return {}
     try:
         with open(GROUPS_FILE, encoding="utf-8") as groups_file:
-            data = json.load(groups_file)
-        return data if isinstance(data, dict) else {}
+            groups_json = json.load(groups_file)
+        return groups_json if isinstance(groups_json, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -2041,10 +2041,10 @@ def _discover_environments() -> list:
     pat = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", re.MULTILINE)
     try:
         with open(envrc_path, encoding="utf-8", errors="replace") as envrc_file:
-            text = envrc_file.read()
+            envrc_text = envrc_file.read()
     except OSError:
         return ["prod"]
-    for m in pat.finditer(text):
+    for m in pat.finditer(envrc_text):
         var = m.group(1).lower()
         for env in canonical_order:
             if var.endswith("_" + env):
@@ -2713,10 +2713,10 @@ def _parse_envrc(path: str) -> dict:
     pat = _re.compile(r"^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
     try:
         with open(path, encoding="utf-8", errors="replace") as source_file:
-            for line in source_file:
-                if line.lstrip().startswith("#"):
+            for source_line in source_file:
+                if source_line.lstrip().startswith("#"):
                     continue
-                m = pat.match(line)
+                m = pat.match(source_line)
                 if not m or m.group(1) not in _RP_ENVRC_KEYS:
                     continue
                 v = m.group(2)
@@ -2903,16 +2903,16 @@ def dbx_list_jobs(env: str, name_query: str = "") -> list:
     if not cached or now - cached[0] > 60:
         client = dbx_client(env)
         jobs = []
-        for j in client.jobs.list(limit=100):
-            name = (j.settings.name if j.settings else None) or str(j.job_id)
-            jobs.append({"job_id": str(j.job_id), "name": name})
+        for job_entry in client.jobs.list(limit=100):
+            name = (job_entry.settings.name if job_entry.settings else None) or str(job_entry.job_id)
+            jobs.append({"job_id": str(job_entry.job_id), "name": name})
         jobs.sort(key=lambda x: x["name"].lower())
         _dbx_jobs_cache[env] = (now, jobs)
         cached = _dbx_jobs_cache[env]
     items = cached[1]
     if name_query:
-        ql = name_query.lower()
-        items = [j for j in items if ql in j["name"].lower()]
+        lowered_query = name_query.lower()
+        items = [job_entry for job_entry in items if lowered_query in job_entry["name"].lower()]
     return items
 
 
@@ -2952,14 +2952,14 @@ def _dbx_jobs_in_window(env: str, start_ms: int, end_ms: int, q: str = "") -> li
     namecache = {job["job_id"]: job["name"] for job in dbx_list_jobs(env)}
     out = []
     for jid, (ov, run) in best.items():
-        name = namecache.get(str(jid))
-        if not name:
+        job_name = namecache.get(str(jid))
+        if not job_name:
             try:
-                name = (client.jobs.get(job_id=jid).settings.name) or str(jid)
+                job_name = (client.jobs.get(job_id=jid).settings.name) or str(jid)
             except Exception:
-                name = str(jid)
+                job_name = str(jid)
         out.append({
-            "job_id": str(jid), "name": name, "run_id": str(run["run_id"]),
+            "job_id": str(jid), "name": job_name, "run_id": str(run["run_id"]),
             "run_start": epoch_ms_to_iso(run["start_ms"]),
             "run_end": epoch_ms_to_iso(run["end_ms"]),
             "overlap_start": epoch_ms_to_iso(run["ov_start"]),
@@ -3001,13 +3001,13 @@ def _dbx_recent_runs(env: str, job_id: int, limit: int = 25) -> list:
     """Normalized recent runs for a job: [{run_id, start_ms, end_ms, life, result}]."""
     client = dbx_client(env)
     out = []
-    for r in client.jobs.list_runs(job_id=job_id, limit=limit, expand_tasks=False):
+    for run_entry in client.jobs.list_runs(job_id=job_id, limit=limit, expand_tasks=False):
         out.append({
-            "run_id": r.run_id,
-            "start_ms": r.start_time or None,
-            "end_ms": r.end_time or None,
-            "life": (r.state.life_cycle_state.value if r.state and r.state.life_cycle_state else None),
-            "result": (r.state.result_state.value if r.state and r.state.result_state else None),
+            "run_id": run_entry.run_id,
+            "start_ms": run_entry.start_time or None,
+            "end_ms": run_entry.end_time or None,
+            "life": (run_entry.state.life_cycle_state.value if run_entry.state and run_entry.state.life_cycle_state else None),
+            "result": (run_entry.state.result_state.value if run_entry.state and run_entry.state.result_state else None),
         })
     return out
 
@@ -3083,11 +3083,11 @@ def dbx_run_targets(client, run_id: int) -> list:
     PROBE known delivery bases (<base>/<cid>/driver) and keep any that actually
     contain files -- so delivered logs are found even when no config is reported
     anywhere."""
-    rd = client.jobs.get_run(run_id=run_id)
+    run_detail = client.jobs.get_run(run_id=run_id)
 
     # Log destinations declared by the run's job_clusters (by key).
     jc_dest = {}
-    for jc in (rd.job_clusters or []):
+    for jc in (run_detail.job_clusters or []):
         if jc.new_cluster:
             d = _dbx_log_dest(jc.new_cluster.cluster_log_conf)
             if d:
@@ -3095,7 +3095,7 @@ def dbx_run_targets(client, run_id: int) -> list:
     bases = set(_DBX_DEFAULT_LOG_BASES) | set(jc_dest.values())
 
     seen, targets = set(), []
-    for t in (rd.tasks or []):
+    for t in (run_detail.tasks or []):
         ci = t.cluster_instance
         cid = ci.cluster_id if ci else None
         if not cid or cid in seen:
@@ -3124,7 +3124,7 @@ def dbx_run_targets(client, run_id: int) -> list:
         for b in bases:
             ddir = b.rstrip("/") + f"/{cid}/driver"
             try:
-                if any(not e.is_dir for e in client.dbfs.list(ddir)):
+                if any(not dbfs_entry.is_dir for dbfs_entry in client.dbfs.list(ddir)):
                     targets.append((cid, ddir))
                     break
             except Exception:
@@ -3152,9 +3152,9 @@ def dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
     def _list_one(t):
         cid, ddir = t
         try:
-            return [(cid, e.path, int(e.file_size or 0))
-                    for e in client.dbfs.list(ddir)
-                    if not e.is_dir and _os.path.basename(e.path).startswith(_DBX_LOG_PREFIXES)]
+            return [(cid, dbfs_entry.path, int(dbfs_entry.file_size or 0))
+                    for dbfs_entry in client.dbfs.list(ddir)
+                    if not dbfs_entry.is_dir and _os.path.basename(dbfs_entry.path).startswith(_DBX_LOG_PREFIXES)]
         except Exception:
             return []
     candidates = []
@@ -3186,16 +3186,16 @@ def dbx_download_run_logs(env: str, run_id: int, progress=None) -> dict:
         base = _os.path.basename(path)
         out_name = f"{cid}__{base}" if multi else base
         try:
-            raw = _dbfs_read_file(client, path, cap)
+            raw_bytes = _dbfs_read_file(client, path, cap)
         except Exception:
-            raw = None
+            raw_bytes = None
         with lock:
             state["done"] += 1
-            if raw is not None:
+            if raw_bytes is not None:
                 with open(_os.path.join(tmpdir, out_name), "wb") as fp:
-                    fp.write(raw)
-                state["bytes"] += len(raw)
-                state["files"].append({"name": out_name, "size": len(raw), "cluster_id": cid})
+                    fp.write(raw_bytes)
+                state["bytes"] += len(raw_bytes)
+                state["files"].append({"name": out_name, "size": len(raw_bytes), "cluster_id": cid})
             if progress:
                 progress({"phase": "downloading", "files_total": total_files,
                           "files_done": state["done"], "bytes": state["bytes"],
