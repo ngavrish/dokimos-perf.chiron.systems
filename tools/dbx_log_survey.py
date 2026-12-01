@@ -53,14 +53,14 @@ def log(message: str) -> None:
 
 DEPTH = int(os.environ.get("DBX_SURVEY_DEPTH", "40"))
 
-def pick_run_with_logs(w: WorkspaceClient, job_id: int) -> PickedRun | None:
+def pick_run_with_logs(client: WorkspaceClient, job_id: int) -> PickedRun | None:
     """Newest run (scanning up to DEPTH, via the auto-paginating iterator since
     the API caps per-page at 25) that has at least one log-bearing cluster."""
-    for br in itertools.islice(w.jobs.list_runs(job_id=job_id, expand_tasks=False), DEPTH):
+    for br in itertools.islice(client.jobs.list_runs(job_id=job_id, expand_tasks=False), DEPTH):
         if br.start_time is None:
             continue
         try:
-            if spa.dbx_run_targets(w, br.run_id):
+            if spa.dbx_run_targets(client, br.run_id):
                 return {"run_id": br.run_id, "start_ms": br.start_time, "end_ms": br.end_time or None}
         except OSError:
             continue
@@ -68,55 +68,55 @@ def pick_run_with_logs(w: WorkspaceClient, job_id: int) -> PickedRun | None:
 
 def main() -> None:
     os.makedirs(OUT, exist_ok=True)
-    w = spa.dbx_client(ENV)
-    jobs = [j for j in spa.dbx_list_jobs(ENV) if "ifp" in j["name"].lower()]
+    client = spa.dbx_client(ENV)
+    jobs = [job for job in spa.dbx_list_jobs(ENV) if "ifp" in job["name"].lower()]
     log(f"surveying {len(jobs)} IFP jobs in {ENV}")
-    results: list[SurveyRow] = []
+    survey_rows: list[SurveyRow] = []
     for i, j in enumerate(jobs, 1):
         name, jid = j["name"], int(j["job_id"])
-        row: SurveyRow = {"job_id": j["job_id"], "name": name, "status": None,
+        survey_row: SurveyRow = {"job_id": j["job_id"], "name": name, "status": None,
                "run_id": None, "run_window": None, "bytes": 0, "files": 0,
                "events": 0, "business_events": 0, "phase_events": 0, "top_loggers": []}
         log(f"[{i}/{len(jobs)}] {name}")
         try:
-            r = pick_run_with_logs(w, jid)
+            r = pick_run_with_logs(client, jid)
             if not r:
-                row["status"] = "no log-bearing run (serverless / no log_conf)"
-                results.append(row)
-                _save(results)
+                survey_row["status"] = "no log-bearing run (serverless / no log_conf)"
+                survey_rows.append(survey_row)
+                _save(survey_rows)
                 continue
-            row["run_id"] = str(r["run_id"])
-            row["run_window"] = f'{spa.epoch_ms_to_iso(r["start_ms"])} -> {spa.epoch_ms_to_iso(r.get("end_ms"))}'
-            res = spa.dbx_download_run_logs(ENV, r["run_id"])
-            d = res.get("dir")
+            survey_row["run_id"] = str(r["run_id"])
+            survey_row["run_window"] = f'{spa.epoch_ms_to_iso(r["start_ms"])} -> {spa.epoch_ms_to_iso(r.get("end_ms"))}'
+            download = spa.dbx_download_run_logs(ENV, r["run_id"])
+            d = download.get("dir")
             if not d:
-                row["status"] = "empty download"
-                results.append(row)
-                _save(results)
+                survey_row["status"] = "empty download"
+                survey_rows.append(survey_row)
+                _save(survey_rows)
                 continue
             dest = os.path.join(OUT, name)
             shutil.rmtree(dest, ignore_errors=True)
             shutil.move(d, dest)
-            row["bytes"] = res.get("total_bytes", 0)
-            row["files"] = len(res.get("files") or [])
+            survey_row["bytes"] = download.get("total_bytes", 0)
+            survey_row["files"] = len(download.get("files") or [])
             ev = fetch_databricks_logs(dest)
-            row["events"] = len(ev)
-            row["business_events"] = sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS))
-            row["phase_events"] = sum(1 for e in ev if e.level == "PHASE")
-            row["top_loggers"] = [f"{n}x {lg}" for lg, n in Counter(e.logger for e in ev).most_common(6)]
-            row["status"] = "ok"
-            log(f"    {row['bytes']//1024} KB, {row['files']} files, {row['events']} events, "
-                f"business={row['business_events']} phase={row['phase_events']}")
+            survey_row["events"] = len(ev)
+            survey_row["business_events"] = sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS))
+            survey_row["phase_events"] = sum(1 for e in ev if e.level == "PHASE")
+            survey_row["top_loggers"] = [f"{n}x {lg}" for lg, n in Counter(e.logger for e in ev).most_common(6)]
+            survey_row["status"] = "ok"
+            log(f"    {survey_row['bytes']//1024} KB, {survey_row['files']} files, {survey_row['events']} events, "
+                f"business={survey_row['business_events']} phase={survey_row['phase_events']}")
         except (OSError, ValueError, KeyError) as exc:
-            row["status"] = f"ERROR: {type(exc).__name__}: {exc}"
-            log(f"    {row['status']}")
-        results.append(row)
-        _save(results)
+            survey_row["status"] = f"ERROR: {type(exc).__name__}: {exc}"
+            log(f"    {survey_row['status']}")
+        survey_rows.append(survey_row)
+        _save(survey_rows)
     log(f"DONE -> {SUMMARY}")
 
-def _save(results: list[SurveyRow]) -> None:
+def _save(survey_rows: list[SurveyRow]) -> None:
     with open(SUMMARY, "w") as f:
-        json.dump(results, f, indent=2)
+        json.dump(survey_rows, f, indent=2)
 
 if __name__ == "__main__":
     main()

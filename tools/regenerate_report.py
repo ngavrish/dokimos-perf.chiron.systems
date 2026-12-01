@@ -68,12 +68,12 @@ def _find_report_by_hash(share_hash: str) -> tuple[Path, ReportMetadata] | None:
     return None
 
 
-def _wrap_logs(entries: CachedEntries) -> LogsData:
-    return entries if isinstance(entries, dict) else {"content": entries}
+def _wrap_logs(cached_entries: CachedEntries) -> LogsData:
+    return cached_entries if isinstance(cached_entries, dict) else {"content": cached_entries}
 
 
-def _earliest_time(entries: CachedEntries) -> str:
-    items = entries if isinstance(entries, list) else entries.get("content", [])
+def _earliest_time(cached_entries: CachedEntries) -> str:
+    items = cached_entries if isinstance(cached_entries, list) else cached_entries.get("content", [])
     times: list[datetime] = []
     for entry in items:
         entry_time = entry.get("time") if isinstance(entry, dict) else None
@@ -96,11 +96,11 @@ def main(argv: list[str]) -> int:
     )
     args = ap.parse_args(argv)
 
-    found = _find_report_by_hash(args.share_hash)
-    if not found:
+    found_report = _find_report_by_hash(args.share_hash)
+    if not found_report:
         print(f"error: no report found with share_hash {args.share_hash!r}", file=sys.stderr)
         return 1
-    report_dir, meta = found
+    report_dir, meta = found_report
 
     urls = meta.get("urls") or []
     if not urls:

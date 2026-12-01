@@ -61,10 +61,10 @@ def candidates() -> list[tuple[str, int, str]]:
                    ("uat", "reports/_dbx_survey_uat/summary.json")]:
         try:
             with open(os.path.join(ROOT, p)) as summary_file:
-                rows = json.load(summary_file)
+                summary_rows = json.load(summary_file)
         except (OSError, ValueError):
             continue
-        for r in rows:
+        for r in summary_rows:
             if r["status"] != "ok":
                 continue
             nm = r["name"]
@@ -77,15 +77,15 @@ def candidates() -> list[tuple[str, int, str]]:
 
 def score(env: str, run_id: int) -> RunScore | None:
     """Download a run's logs, return (business, phase, events, bytes, tmpdir) or None."""
-    res = spa.dbx_download_run_logs(env, run_id)
-    d = res.get("dir")
+    download = spa.dbx_download_run_logs(env, run_id)
+    d = download.get("dir")
     if not d:
         return None
     ev = fetch_databricks_logs(d)
     biz = sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS))
     ph = sum(1 for e in ev if e.level == "PHASE")
     return {"business": biz, "phase": ph, "events": len(ev),
-            "bytes": res.get("total_bytes", 0), "dir": d, "run_id": str(run_id)}
+            "bytes": download.get("total_bytes", 0), "dir": d, "run_id": str(run_id)}
 
 def main() -> None:
     os.makedirs(FIX, exist_ok=True)
@@ -94,14 +94,14 @@ def main() -> None:
     manifest: list[ManifestRow] = []
     for i, (env, jid, name) in enumerate(cands, 1):
         log(f"[{i}/{len(cands)}] {env}:{name}")
-        w = spa.dbx_client(env)
+        client = spa.dbx_client(env)
         best: RunScore | None = None
         scanned = 0
-        for br in itertools.islice(w.jobs.list_runs(job_id=jid, expand_tasks=False), MAXRUNS):
+        for br in itertools.islice(client.jobs.list_runs(job_id=jid, expand_tasks=False), MAXRUNS):
             if br.start_time is None:
                 continue
             try:
-                if not spa.dbx_run_targets(w, br.run_id):
+                if not spa.dbx_run_targets(client, br.run_id):
                     continue
             except OSError:
                 continue

@@ -107,7 +107,7 @@ def query_series(query: str, from_ts: int, to_ts: int, timeout: int = 30) -> lis
     series = payload.get("series") or []
     if not series:
         return []
-    return [[p[0], p[1]] for p in series[0].get("pointlist", []) if p[0] is not None and p[1] is not None]
+    return [[point[0], point[1]] for point in series[0].get("pointlist", []) if point[0] is not None and point[1] is not None]
 
 
 def collect(
@@ -125,7 +125,7 @@ def collect(
     from_ts = int(from_ts or to_ts - 3600)
     scope = "service:{svc}" + (f",env:{env}" if env else "")
 
-    out: ResourceSnapshot = {"from": from_ts, "to": to_ts, "site": DD_SITE, "services": {}}
+    snapshot: ResourceSnapshot = {"from": from_ts, "to": to_ts, "site": DD_SITE, "services": {}}
     for svc in services:
         lanes: Lanes = {}
         errors: dict[str, str] = {}
@@ -137,18 +137,18 @@ def collect(
                 lanes[label] = []
                 lanes.setdefault("_errors", errors)
                 errors[label] = str(exc)[:200]
-        out["services"][svc] = lanes
-    return out
+        snapshot["services"][svc] = lanes
+    return snapshot
 
 
-def summarise(data: ResourceSnapshot) -> list[str]:
+def summarise(snapshot: ResourceSnapshot) -> list[str]:
     """One line per service per lane: min, max and the drift across the window.
 
     Drift is the point of the whole thing - a pool that ends far above where it
     started is the shape worth looking at.
     """
     lines = []
-    for svc, lanes in data.get("services", {}).items():
+    for svc, lanes in snapshot.get("services", {}).items():
         lines.append(f"{svc}:")
         for label, points in lanes.items():
             if label.startswith("_"):

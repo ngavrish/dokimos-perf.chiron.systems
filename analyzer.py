@@ -1385,7 +1385,7 @@ class LogsPage(TypedDict, total=False):
 
 class LogsData(TypedDict, total=False):
     content: list[LogEntry]
-    items: list[LogEntry]
+    log_items: list[LogEntry]
     page: LogsPage
 
 
@@ -1546,35 +1546,35 @@ class LaunchTiming(TypedDict, total=False):
     max: float
 
 
-def _parse_rp_timestamp(value: str | None) -> datetime | None:
+def _parse_rp_timestamp(timestamp_text: str | None) -> datetime | None:
     """Parse a Report Portal ISO timestamp; None when absent or malformed."""
-    if not value:
+    if not timestamp_text:
         return None
     try:
-        return datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return datetime.fromisoformat(timestamp_text.replace('Z', '+00:00'))
     except ValueError:
         return None
 
 
-def _percentile(values: Sequence[float], pct: float) -> float | None:
+def _percentile(samples: Sequence[float], pct: float) -> float | None:
     """Return the `pct`-th percentile of `values` (0..100), or None if empty.
 
     Uses statistics.quantiles with the inclusive method when there are enough
     samples. Falls back to a manual interpolation for very small lists where
     quantiles() raises or is unreliable.
     """
-    if not values:
+    if not samples:
         return None
-    if len(values) == 1:
-        return values[0]
+    if len(samples) == 1:
+        return samples[0]
     try:
-        cutpoints = _quantiles(values, n=100, method='inclusive')
+        cutpoints = _quantiles(samples, n=100, method='inclusive')
         # cutpoints[i] is the (i+1)th percentile.
         idx = max(0, min(98, round(pct) - 1))
         return cutpoints[idx]
     except ValueError:
         # Linear interpolation fallback for tiny samples.
-        ordered = sorted(values)
+        ordered = sorted(samples)
         k = (len(ordered) - 1) * (pct / 100.0)
         lo, hi = int(k), min(int(k) + 1, len(ordered) - 1)
         frac = k - lo
@@ -1719,8 +1719,8 @@ def fetch_datadog_traces(from_ts: int, to_ts: int, limit: int = 50, min_duration
             data = json.loads(response.read().decode())
             spans: list[DdSpan] = data.get('data', [])
             return spans
-    except (OSError, ValueError) as e:
-        print(f"  Warning: Datadog API error: {e}")
+    except (OSError, ValueError) as error:
+        print(f"  Warning: Datadog API error: {error}")
         return []
 
 
@@ -1828,12 +1828,12 @@ def load_logs_from_cache(launch_id: str, *, with_responses: bool = False) -> Log
     cache_path = get_cache_path(launch_id, with_responses=with_responses)
     if os.path.exists(cache_path):
         try:
-            with open(cache_path) as f:
-                data: LogsData = json.load(f)
-                print(f"  Loaded {len(data.get('content', []))} logs from cache ({os.path.basename(cache_path)})")
-                return data
-        except (OSError, ValueError) as e:
-            print(f"  Warning: Failed to load cache: {e}")
+            with open(cache_path) as cache_file:
+                cached_logs: LogsData = json.load(cache_file)
+                print(f"  Loaded {len(cached_logs.get('content', []))} logs from cache ({os.path.basename(cache_path)})")
+                return cached_logs
+        except (OSError, ValueError) as error:
+            print(f"  Warning: Failed to load cache: {error}")
     return None
 
 
@@ -1845,8 +1845,8 @@ def save_logs_to_cache(launch_id: str, logs_data: LogsData, *, with_responses: b
         with open(cache_path, 'w') as f:
             json.dump(logs_data, f)
         print(f"  Saved logs to cache: {cache_path}")
-    except (OSError, TypeError, ValueError) as e:
-        print(f"  Warning: Failed to save cache: {e}")
+    except (OSError, TypeError, ValueError) as error:
+        print(f"  Warning: Failed to save cache: {error}")
 
 
 def fetch_logs_with_cache(launch_id: str, max_retries: int = 3, *, with_responses: bool = False) -> LogsData:
@@ -1870,12 +1870,12 @@ def load_dd_traces_from_cache(launch_id: str) -> list[DdSpan] | None:
     cache_path = get_dd_cache_path(launch_id)
     if os.path.exists(cache_path):
         try:
-            with open(cache_path) as f:
-                spans: list[DdSpan] = json.load(f)
+            with open(cache_path) as cache_file:
+                spans: list[DdSpan] = json.load(cache_file)
                 print(f"    Loaded {len(spans)} DD traces from cache ({os.path.basename(cache_path)})")
                 return spans
-        except (OSError, ValueError) as e:
-            print(f"    Warning: Failed to load DD cache: {e}")
+        except (OSError, ValueError) as error:
+            print(f"    Warning: Failed to load DD cache: {error}")
     return None
 
 
@@ -1887,8 +1887,8 @@ def save_dd_traces_to_cache(launch_id: str, traces: list[DdSpan]) -> None:
         with open(cache_path, 'w') as f:
             json.dump(traces, f)
         print(f"    Saved {len(traces)} DD traces to cache: {os.path.basename(cache_path)}")
-    except (OSError, TypeError, ValueError) as e:
-        print(f"    Warning: Failed to save DD cache: {e}")
+    except (OSError, TypeError, ValueError) as error:
+        print(f"    Warning: Failed to save DD cache: {error}")
 
 
 def fetch_dd_traces_with_cache(launch_id: str, from_ts: int, to_ts: int, limit: int = 200, min_duration_s: float = 3.0) -> list[DdSpan]:
@@ -2730,12 +2730,12 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
         for launch_idx, detailed in enumerate(detailed_timings_list):
             for endpoint, data in detailed.items():
                 for slow_req in data.get('slow_requests', []):
-                    ts = _parse_rp_timestamp(slow_req.get('timestamp'))
-                    if ts is not None:
-                        all_timestamps.append(ts)
+                    slow_time = _parse_rp_timestamp(slow_req.get('timestamp'))
+                    if slow_time is not None:
+                        all_timestamps.append(slow_time)
                         slow_requests_by_launch[launch_idx].append({
                             'endpoint': endpoint,
-                            'timestamp': ts,
+                            'timestamp': slow_time,
                             'duration': slow_req['duration'],
                             'payload': slow_req.get('payload', '')
                         })
@@ -2758,7 +2758,7 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
         resources_found: set[str] = set()
         services_found: set[str] = set()
         resource_by_launch: dict[int, ResourceSnapshot] = {}
-        matchable_endpoints: set[str] = set().union(*[set(t.keys()) for t in timings_list])
+        matchable_endpoints: set[str] = set().union(*[set(launch_timings.keys()) for launch_timings in timings_list])
 
         for launch_idx, (range_start, range_end) in sorted(launch_time_ranges.items()):
             # Add buffer around the launch time range
@@ -2849,12 +2849,12 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
         print(f"  Services found: {', '.join(sorted(services_found)[:10])}")
         print(f"  Sample resources: {', '.join(list(resources_found)[:5])}")
 
-        for ep, ep_launch_traces in dd_traces_by_endpoint_launch.items():
-            total = sum(len(t) for t in ep_launch_traces.values())
+        for endpoint_name, ep_launch_traces in dd_traces_by_endpoint_launch.items():
+            total = sum(len(launch_traces_list) for launch_traces_list in ep_launch_traces.values())
             if total:
                 # Show breakdown by launch
                 breakdown = [f"L{idx+1}:{len(traces)}" for idx, traces in sorted(ep_launch_traces.items())]
-                print(f"  {ep[:55]}... -> {total} traces ({', '.join(breakdown)})")
+                print(f"  {endpoint_name[:55]}... -> {total} traces ({', '.join(breakdown)})")
 
     # Collect all endpoints
     endpoint_names: set[str] = set()
@@ -2896,8 +2896,8 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
         if not populated or not all_durations:
             continue
 
-        fastest_pl = min(populated, key=lambda x: x['median'] or 0.0)
-        slowest_pl = max(populated, key=lambda x: x['median'] or 0.0)
+        fastest_pl = min(populated, key=lambda pipeline_row: pipeline_row['median'] or 0.0)
+        slowest_pl = max(populated, key=lambda pipeline_row: pipeline_row['median'] or 0.0)
 
         endpoint_aggregate_stats[endpoint] = {
             'all_count':           len(all_durations),
@@ -3096,10 +3096,10 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
                 launch_label = f"Launch {launch_idx + 1}: {base_label}"
                 trace_rows = []
 
-                for endpoint_trace in sorted(traces, key=lambda t: t['duration_s'], reverse=True):
+                for endpoint_trace in sorted(traces, key=lambda trace_row: trace_row['duration_s'], reverse=True):
                     try:
-                        dt = datetime.fromisoformat(endpoint_trace['timestamp'].replace('Z', '+00:00')).astimezone(la_tz)
-                        time_str = dt.strftime("%m/%d %H:%M:%S")
+                        trace_dt = datetime.fromisoformat(endpoint_trace['timestamp'].replace('Z', '+00:00')).astimezone(la_tz)
+                        time_str = trace_dt.strftime("%m/%d %H:%M:%S")
                     except (ValueError, TypeError):
                         time_str = endpoint_trace['timestamp'][:19]
 
@@ -3221,8 +3221,8 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
     # Tab 4: existing full N-launch comparison.
     show_tabs = n >= _MIN_LAUNCHES_FOR_FULL_TAB
 
-    def _fmt_secs(v: float | None) -> str:
-        return f"{v:.3f}s" if v is not None else "N/A"
+    def _fmt_secs(seconds: float | None) -> str:
+        return f"{seconds:.3f}s" if seconds is not None else "N/A"
 
     def _diff_pct_html(slower: float | None, faster: float | None) -> str:
         if faster is None or slower is None or faster <= 0:
@@ -3472,8 +3472,8 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
             'pipeline_drain', 'optimize_table',
         )
 
-        def _ts_ms(dt: datetime) -> int:
-            return int(dt.timestamp() * 1000)
+        def _ts_ms(trace_dt: datetime) -> int:
+            return int(trace_dt.timestamp() * 1000)
 
         def _make_event_burst(group: list[TimelineEvent]) -> TimelineEvent:
             if len(group) == 1:
@@ -3497,9 +3497,9 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
         # Lane 1: RP launches -- derive (start, end) per launch from log entries.
         rp_launches_data: list[TimelineLaunch] = []
         for i, logs in enumerate(logs_list):
-            entries = logs.get('content', logs.get('items', []))
+            log_entries = logs.get('content', logs.get('items', []))
             launch_times: list[datetime] = []
-            for entry in entries:
+            for entry in log_entries:
                 if not isinstance(entry, dict):
                     continue
                 entry_time = _parse_rp_timestamp(entry.get('time'))
@@ -3517,15 +3517,15 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
         # Lane 2: Databricks phase intervals.
         db_phases_data: list[TimelinePhase] = [
             {
-                'logger':     e.logger,
-                'start':      _ts_ms(e.timestamp),
-                'end':        _ts_ms(e.end_timestamp),
-                'duration_s': e.duration_s,
-                'message':    e.message,
-                'approx':     e.approx,
+                'logger':     dbx_event.logger,
+                'start':      _ts_ms(dbx_event.timestamp),
+                'end':        _ts_ms(dbx_event.end_timestamp),
+                'duration_s': dbx_event.duration_s,
+                'message':    dbx_event.message,
+                'approx':     dbx_event.approx,
             }
-            for e in databricks_events
-            if e.level == 'PHASE' and e.end_timestamp and e.duration_s
+            for dbx_event in databricks_events
+            if dbx_event.level == 'PHASE' and dbx_event.end_timestamp and dbx_event.duration_s
         ]
 
         # Lane 3: business-logger point events, with near-collocated events
@@ -3582,8 +3582,8 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
         for launch_idx, detailed in enumerate(detailed_timings_list or []):
             for endpoint, data in (detailed or {}).items():
                 for sr in data.get('slow_requests', []):
-                    ts = _parse_rp_timestamp(sr.get('timestamp'))
-                    if ts is None:
+                    slow_time = _parse_rp_timestamp(sr.get('timestamp'))
+                    if slow_time is None:
                         continue
                     raw_pl = sr.get('payload') or ''
                     if _is_real_payload(raw_pl):
@@ -3593,7 +3593,7 @@ def generate_multi_comparison_html(launch_labels: list[str], logs_list: list[Log
                         pl = _representative_payload.get(endpoint, '')
                         borrowed = bool(pl)
                     slow_reqs_data.append({
-                        'ts_ms':            _ts_ms(ts),
+                        'ts_ms':            _ts_ms(slow_time),
                         'endpoint':         endpoint,
                         'duration_s':       sr.get('duration', 0),
                         'launch_idx':       launch_idx,

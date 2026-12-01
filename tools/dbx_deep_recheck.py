@@ -38,16 +38,16 @@ def log(message: str) -> None:
     print(message, flush=True)
 
 
-def deep_pick(w: WorkspaceClient, job_id: int) -> PickedRun | None:
+def deep_pick(client: WorkspaceClient, job_id: int) -> PickedRun | None:
     """Most recent run (scanning up to LIMIT, via the auto-paginating iterator
     since the API caps per-page limit at 25) that has a log-bearing cluster."""
-    gen = w.jobs.list_runs(job_id=job_id, expand_tasks=False)
+    gen = client.jobs.list_runs(job_id=job_id, expand_tasks=False)
     for br in itertools.islice(gen, LIMIT):
         rid = br.run_id
         if br.start_time is None:
             continue
         try:
-            if spa.dbx_run_targets(w, rid):
+            if spa.dbx_run_targets(client, rid):
                 return {"run_id": rid, "start_ms": br.start_time, "end_ms": br.end_time or None}
         except OSError:
             continue
@@ -56,24 +56,24 @@ def deep_pick(w: WorkspaceClient, job_id: int) -> PickedRun | None:
 
 def main() -> None:
     with open(SUMMARY) as summary_file:
-        rows = json.load(summary_file)
-    w = spa.dbx_client(ENV)
-    todo = [r for r in rows if r["status"] != "ok"]
+        summary_rows = json.load(summary_file)
+    client = spa.dbx_client(ENV)
+    todo = [r for r in summary_rows if r["status"] != "ok"]
     log(f"deep re-check of {len(todo)} non-ok jobs, scanning up to {LIMIT} runs each")
     for i, row in enumerate(todo, 1):
         name, jid = row["name"], int(row["job_id"])
         log(f"[{i}/{len(todo)}] {name}")
         try:
-            r = deep_pick(w, jid)
+            r = deep_pick(client, jid)
             if not r:
                 row["status"] = f"no log-bearing run in last {LIMIT}"
-                _save(rows)
+                _save(summary_rows)
                 continue
-            res = spa.dbx_download_run_logs(ENV, r["run_id"])
-            d = res.get("dir")
+            download = spa.dbx_download_run_logs(ENV, r["run_id"])
+            d = download.get("dir")
             if not d:
                 row["status"] = "empty download"
-                _save(rows)
+                _save(summary_rows)
                 continue
             dest = os.path.join(OUT, name)
             shutil.rmtree(dest, ignore_errors=True)
@@ -82,7 +82,7 @@ def main() -> None:
             row.update({
                 "run_id": str(r["run_id"]),
                 "run_window": f'{spa.epoch_ms_to_iso(r["start_ms"])} -> {spa.epoch_ms_to_iso(r.get("end_ms"))}',
-                "bytes": res.get("total_bytes", 0), "files": len(res.get("files") or []),
+                "bytes": download.get("total_bytes", 0), "files": len(download.get("files") or []),
                 "events": len(ev),
                 "business_events": sum(1 for e in ev if e.level != "PHASE" and e.logger.startswith(BUSINESS)),
                 "phase_events": sum(1 for e in ev if e.level == "PHASE"),
@@ -94,13 +94,13 @@ def main() -> None:
         except (OSError, ValueError, KeyError) as exc:
             row["status"] = f"ERROR: {type(exc).__name__}: {exc}"
             log(f"    {row['status']}")
-        _save(rows)
+        _save(summary_rows)
     log("DEEP RE-CHECK DONE")
 
 
-def _save(rows: list[dict[str, object]]) -> None:
+def _save(summary_rows: list[dict[str, object]]) -> None:
     with open(SUMMARY, "w") as summary_file:
-        json.dump(rows, summary_file, indent=2)
+        json.dump(summary_rows, summary_file, indent=2)
 
 
 if __name__ == "__main__":

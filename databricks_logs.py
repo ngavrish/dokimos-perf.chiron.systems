@@ -47,7 +47,7 @@ class LogEvent:
     duration_s: float | None = None        # PHASE intervals: known duration from log line
 
     def to_dict(self) -> dict[str, str | bool | float]:
-        d: dict[str, str | bool | float] = {
+        event_fields: dict[str, str | bool | float] = {
             "timestamp": self.timestamp.astimezone(timezone.utc).isoformat(),
             "source": self.source,
             "level": self.level,
@@ -56,10 +56,10 @@ class LogEvent:
             "approx": self.approx,
         }
         if self.end_timestamp is not None:
-            d["end_timestamp"] = self.end_timestamp.astimezone(timezone.utc).isoformat()
+            event_fields["end_timestamp"] = self.end_timestamp.astimezone(timezone.utc).isoformat()
         if self.duration_s is not None:
-            d["duration_s"] = self.duration_s
-        return d
+            event_fields["duration_s"] = self.duration_s
+        return event_fields
 
 
 # log4j:  YY/MM/DD HH:MM:SS LEVEL Logger$: message
@@ -293,17 +293,17 @@ def _refine_phase_intervals(events: list[LogEvent]) -> None:
     means the earlier phase's end timestamp was anchored to a GC line that
     actually fired during the later phase. Mutates events in place."""
     phases: list[tuple[LogEvent, datetime, float]] = [
-        (e, e.end_timestamp, e.duration_s)
-        for e in events
-        if e.level == "PHASE" and e.end_timestamp is not None and e.duration_s is not None
+        (dbx_event, dbx_event.end_timestamp, dbx_event.duration_s)
+        for dbx_event in events
+        if dbx_event.level == "PHASE" and dbx_event.end_timestamp is not None and dbx_event.duration_s is not None
     ]
     phases.sort(key=lambda phase: phase[1])
     for i in range(len(phases) - 1):
-        cur, cur_end, cur_duration = phases[i]
-        nxt = phases[i + 1][0]
-        if cur_end > nxt.timestamp:
-            cur.end_timestamp = nxt.timestamp
-            cur.timestamp = nxt.timestamp - timedelta(seconds=cur_duration)
+        current_phase, cur_end, cur_duration = phases[i]
+        next_phase = phases[i + 1][0]
+        if cur_end > next_phase.timestamp:
+            current_phase.end_timestamp = next_phase.timestamp
+            current_phase.timestamp = next_phase.timestamp - timedelta(seconds=cur_duration)
 
 
 def fetch_databricks_logs(
