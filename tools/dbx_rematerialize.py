@@ -1,6 +1,11 @@
-import json, os, shutil, sys
+import json
+import os
+import shutil
+import sys
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import spa
+
 ROOT=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FIX=os.path.join(ROOT,"reports","_dbx_fixtures"); MANIFEST=os.path.join(FIX,"manifest.json")
 m=json.load(open(MANIFEST))

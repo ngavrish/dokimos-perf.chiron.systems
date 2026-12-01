@@ -30,24 +30,24 @@ Options:
 Opens an HTML report at http://localhost:9999
 """
 
-import sys
-import re
+import argparse
+import http.server
 import json
 import os
-import argparse
+import re
+import socketserver
+import sys
 import time
 import urllib.request
-import http.server
-import socketserver
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone, timedelta
-from statistics import median as _median, quantiles as _quantiles
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta, timezone
+from statistics import median as _median
+from statistics import quantiles as _quantiles
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 from databricks_logs import fetch_databricks_logs
-
 
 # ---------------------------------------------------------------------------
 # Shared report CSS
@@ -1406,9 +1406,10 @@ def _encrypt_report_payload(plaintext_bytes: bytes, password: str) -> dict:
     """
     import base64
     import secrets
-    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
     salt = secrets.token_bytes(16)
     iv = secrets.token_bytes(12)
@@ -1526,7 +1527,7 @@ def extract_launch_id(url: str) -> str:
       - Plain launch ID (numeric or UUID)
     """
     # Handle full Report Portal UI URLs with UUID: /launches/all/uuid
-    match = re.search(r'launches/(?:all/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', url, re.I)
+    match = re.search(r'launches/(?:all/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', url, re.IGNORECASE)
     if match:
         return match.group(1)
 
@@ -1536,13 +1537,13 @@ def extract_launch_id(url: str) -> str:
         return match.group(1)
 
     # Handle API URLs with launchId parameter (UUID or numeric)
-    match = re.search(r'launchId=([0-9a-f-]+)', url, re.I)
+    match = re.search(r'launchId=([0-9a-f-]+)', url, re.IGNORECASE)
     if match:
         return match.group(1)
 
     # Handle plain launch ID (UUID format)
     uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    if re.match(uuid_pattern, url.strip(), re.I):
+    if re.match(uuid_pattern, url.strip(), re.IGNORECASE):
         return url.strip()
 
     # Handle plain numeric ID
@@ -1561,7 +1562,7 @@ def resolve_launch_id(launch_id: str) -> dict:
 
     # Check if it's a UUID
     uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    is_uuid = bool(re.match(uuid_pattern, launch_id, re.I))
+    is_uuid = bool(re.match(uuid_pattern, launch_id, re.IGNORECASE))
 
     if is_uuid:
         url = f"{api_base}/launch/uuid/{launch_id}"
@@ -1616,7 +1617,7 @@ def load_logs_from_cache(launch_id: str, with_responses: bool = False) -> Option
     cache_path = get_cache_path(launch_id, with_responses)
     if os.path.exists(cache_path):
         try:
-            with open(cache_path, 'r') as f:
+            with open(cache_path) as f:
                 data = json.load(f)
                 print(f"  Loaded {len(data.get('content', []))} logs from cache ({os.path.basename(cache_path)})")
                 return data
@@ -1658,7 +1659,7 @@ def load_dd_traces_from_cache(launch_id: str) -> Optional[list]:
     cache_path = get_dd_cache_path(launch_id)
     if os.path.exists(cache_path):
         try:
-            with open(cache_path, 'r') as f:
+            with open(cache_path) as f:
                 data = json.load(f)
                 print(f"    Loaded {len(data)} DD traces from cache ({os.path.basename(cache_path)})")
                 return data
@@ -3444,7 +3445,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         '<button class="tab-btn"        data-tab="4" onclick="switchTab(4)">Timeline</button>'
         if timeline_data else ''
     )
-    _timeline_tab_pane = f'''
+    _timeline_tab_pane = '''
         <div class="tab-pane" data-tab-pane="4">
             <div class="tab-intro">Pipeline timeline: RP launches, Databricks phases, business events, and slow requests (&gt;3s) overlaid on the full job window. Tilde (~) marks timestamps inferred from a nearby anchor; near-collocated events collapse into burst markers.</div>
             <div class="timeline-wrapper">
@@ -3987,7 +3988,7 @@ def generate_multi_comparison_html(launch_labels: list, logs_list: list, timings
         }}
         function _utcFull(epochMs) {{
             const d = new Date(epochMs);
-            return d.toISOString().replace('T', ' ').replace(/\.\d+Z$/, 'Z');
+            return d.toISOString().replace('T', ' ').replace(/\\.\\d+Z$/, 'Z');
         }}
         function _escapeHtml(s) {{
             return String(s == null ? '' : s)

@@ -3,8 +3,12 @@
 deeper run history (up to LIMIT runs) for the most recent run that actually has
 driver logs, download + parse it. Updates reports/_dbx_survey/summary.json in
 place. Read-only against Databricks (never triggers a run)."""
-import json, os, shutil, sys
+import json
+import os
+import shutil
+import sys
 from collections import Counter
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import spa
 from databricks_logs import fetch_databricks_logs

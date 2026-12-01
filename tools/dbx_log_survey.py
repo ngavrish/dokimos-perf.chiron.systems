@@ -3,7 +3,11 @@
 logs, download them (capped), parse, and score how analyzable they are. Writes
 fixtures to reports/_dbx_survey/<job>/ and a summary JSON. Run from repo root with
 the SPA venv so spa/databricks_logs import cleanly."""
-import json, os, shutil, sys, time
+import json
+import os
+import shutil
+import sys
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import spa
 from databricks_logs import fetch_databricks_logs

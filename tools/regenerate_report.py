@@ -29,9 +29,9 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(_HERE.parent))
 
-import analyzer  # noqa: E402
-from databricks_logs import fetch_databricks_logs  # noqa: E402
-from spa import _generate_report_password, REPORTS_DIR  # noqa: E402
+import analyzer
+from databricks_logs import fetch_databricks_logs
+from spa import REPORTS_DIR, _generate_report_password
 
 
 def _find_report_by_hash(share_hash: str):

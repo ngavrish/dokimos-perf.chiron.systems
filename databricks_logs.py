@@ -107,7 +107,7 @@ _MONTHS = {m: i + 1 for i, m in enumerate(
 def _open_text(path: Path):
     if path.suffix == ".gz":
         return gzip.open(path, mode="rt", encoding="utf-8", errors="replace")
-    return open(path, mode="r", encoding="utf-8", errors="replace")
+    return open(path, encoding="utf-8", errors="replace")
 
 
 def parse_log4j_file(path: Path) -> Iterator[LogEvent]:

@@ -30,15 +30,15 @@ Options:
 Opens an HTML report at http://localhost:9999
 """
 
-import sys
-import re
+import argparse
+import http.server
 import json
 import os
-import argparse
+import re
+import socketserver
+import sys
 import time
 import urllib.request
-import http.server
-import socketserver
 from collections import defaultdict
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -66,7 +66,7 @@ def extract_launch_id(url: str) -> str:
       - Plain launch ID (numeric or UUID)
     """
     # Handle full Report Portal UI URLs with UUID: /launches/all/uuid
-    match = re.search(r'launches/(?:all/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', url, re.I)
+    match = re.search(r'launches/(?:all/)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', url, re.IGNORECASE)
     if match:
         return match.group(1)
 
@@ -76,13 +76,13 @@ def extract_launch_id(url: str) -> str:
         return match.group(1)
 
     # Handle API URLs with launchId parameter (UUID or numeric)
-    match = re.search(r'launchId=([0-9a-f-]+)', url, re.I)
+    match = re.search(r'launchId=([0-9a-f-]+)', url, re.IGNORECASE)
     if match:
         return match.group(1)
 
     # Handle plain launch ID (UUID format)
     uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    if re.match(uuid_pattern, url.strip(), re.I):
+    if re.match(uuid_pattern, url.strip(), re.IGNORECASE):
         return url.strip()
 
     # Handle plain numeric ID
@@ -101,7 +101,7 @@ def resolve_launch_id(launch_id: str) -> dict:
 
     # Check if it's a UUID
     uuid_pattern = r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
-    is_uuid = bool(re.match(uuid_pattern, launch_id, re.I))
+    is_uuid = bool(re.match(uuid_pattern, launch_id, re.IGNORECASE))
 
     if is_uuid:
         url = f"{api_base}/launch/uuid/{launch_id}"

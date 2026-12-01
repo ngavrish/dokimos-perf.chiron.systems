@@ -101,7 +101,7 @@ def collect(
     """
     to_ts = int(to_ts or time.time())
     from_ts = int(from_ts or to_ts - 3600)
-    scope = f"service:{{svc}}" + (f",env:{env}" if env else "")
+    scope = "service:{svc}" + (f",env:{env}" if env else "")
 
     out = {"from": from_ts, "to": to_ts, "site": DD_SITE, "services": {}}
     for svc in services:

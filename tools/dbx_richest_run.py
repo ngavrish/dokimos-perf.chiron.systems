@@ -4,8 +4,12 @@ recent log-bearing runs, download+parse each, and keep the single run with the
 MOST business-logger events (tiebreak: size) as a canonical fixture under
 reports/_dbx_fixtures/<env>__<pipeline>/. Writes a manifest. Read-only against
 Databricks (never triggers a run). Usage: dbx_richest_run.py [max_runs]"""
-import json, os, shutil, sys, itertools
-from collections import Counter
+import itertools
+import json
+import os
+import shutil
+import sys
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import spa
 from databricks_logs import fetch_databricks_logs
@@ -84,7 +88,7 @@ def main():
             else:
                 shutil.rmtree(s["dir"], ignore_errors=True)
         if not best:
-            log("    no scorable runs");
+            log("    no scorable runs")
             manifest.append({"env": env, "name": name, "status": "no logs"}); _save(manifest); continue
         # Key the dir by env+job_id so different jobs that share a display name
         # (e.g. a scheduled job and its dev clone) don't overwrite each other.

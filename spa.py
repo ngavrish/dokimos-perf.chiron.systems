@@ -41,7 +41,7 @@ import secrets
 import socketserver
 import sys
 import urllib.error
-from datetime import datetime, date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -654,7 +654,7 @@ def _select_random_20(rel_paths: list, seed: int) -> tuple:
     includes, log = [], []
     for ap in _iter_feature_files(rel_paths):
         try:
-            with open(ap, "r", encoding="utf-8", errors="replace") as fh:
+            with open(ap, encoding="utf-8", errors="replace") as fh:
                 lines = fh.readlines()
         except OSError:
             continue
@@ -1619,7 +1619,7 @@ def _load_pipelines() -> list:
     if not os.path.isfile(PIPELINES_FILE):
         return []
     try:
-        with open(PIPELINES_FILE, "r", encoding="utf-8") as f:
+        with open(PIPELINES_FILE, encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, list) else []
     except (OSError, ValueError) as exc:
@@ -1638,7 +1638,7 @@ def _load_pipelines() -> list:
             print(f"WARN: pipelines.json unreadable ({exc})", file=sys.stderr)
         if os.path.isfile(bak):
             try:
-                with open(bak, "r", encoding="utf-8") as f:
+                with open(bak, encoding="utf-8") as f:
                     data = json.load(f)
                 if isinstance(data, list):
                     print(
@@ -1691,7 +1691,7 @@ def _load_groups() -> dict:
     if not os.path.isfile(GROUPS_FILE):
         return {}
     try:
-        with open(GROUPS_FILE, "r", encoding="utf-8") as f:
+        with open(GROUPS_FILE, encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
@@ -1950,7 +1950,7 @@ def _create_pipeline(cfg: dict, iteration_index: int = 1, iteration_count: int =
         "finished_at":   None,
         "rp_url":        None,
         "logs": [
-            f"[{_now_iso()}] pipeline created: id={record_id_placeholder()}"  # noqa: F821
+            f"[{_now_iso()}] pipeline created: id={record_id_placeholder()}"
         ],
     }
     # Reify the log line with the real ID now that we have one.
@@ -2041,7 +2041,7 @@ def _discover_environments() -> list:
     found: set = set()
     pat = re.compile(r"^\s*export\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", re.MULTILINE)
     try:
-        with open(envrc_path, "r", encoding="utf-8", errors="replace") as f:
+        with open(envrc_path, encoding="utf-8", errors="replace") as f:
             text = f.read()
     except OSError:
         return ["prod"]
@@ -2713,7 +2713,7 @@ def _parse_envrc(path: str) -> dict:
     out = {}
     pat = _re.compile(r"^\s*(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$")
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
                 if line.lstrip().startswith("#"):
                     continue
@@ -4912,7 +4912,7 @@ _BADGE_LABEL = {
 SURFACE_BADGE_HTML = f'<span class="surface-badge surface-badge--{PROFILE}">{_BADGE_LABEL}</span>'
 
 def _pnav_on(p: str) -> str:
-    return ' class="on"' if PROFILE == p else ''
+    return ' class="on"' if p == PROFILE else ''
 
 # Mirror the V-Model gateway's top nav verbatim (labels, links, order) so the
 # menu is identical across every surface. Only the "Data validation" entry is
@@ -4938,6 +4938,7 @@ else:
     NEW_ACTIVE, PIPE_ACTIVE = "", " active"
 
 import html as _html
+
 # Preset <option>s + their env/parallel defaults are generated from the active
 # surface's preset set (regression -> the 4 suites; data_validation -> the two
 # full-catalog validators) so both surfaces stay in lockstep with the backend.
@@ -7282,13 +7283,13 @@ SPA_HTML = f"""<!DOCTYPE html>
         // /pipelines/<id>   -> Pipelines tab, that pipeline auto-selected
         // /reports          -> Reports tab
         function _routeFromPath(path, fromPop) {{
-            const gm = (path || '/').match(/^\/groups\/([A-Za-z0-9_-]+)\/?$/);
+            const gm = (path || '/').match(/^\\/groups\\/([A-Za-z0-9_-]+)\\/?$/);
             if (gm) {{
                 showTab('pipelines', {{fromPop: fromPop}});
                 _selectGroup(gm[1], {{fromPop: fromPop}});
                 return;
             }}
-            const m = (path || '/').match(/^\/pipelines\/([A-Za-z0-9_-]+)\/?$/);
+            const m = (path || '/').match(/^\\/pipelines\\/([A-Za-z0-9_-]+)\\/?$/);
             if (m) {{
                 _selectedPipelineId = m[1];
                 showTab('pipelines', {{fromPop: fromPop}});
@@ -7331,7 +7332,7 @@ if BASE_PATH:
 class _SpaHandler(http.server.BaseHTTPRequestHandler):
     server_version = "DokimosPerformance/1.0"
 
-    def log_message(self, format, *args):  # noqa: A002 -- match base sig
+    def log_message(self, format, *args):
         if os.environ.get("RP_PERF_REPORT_VERBOSE") == "1":
             super().log_message(format, *args)
 
@@ -7360,7 +7361,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         self._send_json(500, {"error": msg})
 
     # ---- GET ----
-    def do_GET(self):  # noqa: N802
+    def do_GET(self):
         path = self.path.split("?", 1)[0]
         path = _strip_base(path)
 
@@ -7540,7 +7541,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
         self._send(200, ctype, body, cache_control="public, max-age=86400")
 
     # ---- POST ----
-    def do_POST(self):  # noqa: N802
+    def do_POST(self):
         path = self.path.split("?", 1)[0]
         path = _strip_base(path)
         if path == "/api/generate":
@@ -7611,7 +7612,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_tests_file(self):
         # Parse ?path=... from the query string.
-        from urllib.parse import urlsplit, parse_qs
+        from urllib.parse import parse_qs, urlsplit
         qs = parse_qs(urlsplit(self.path).query)
         rel = (qs.get("path") or [""])[0]
         abs_path = _safe_test_path(rel)
@@ -7630,7 +7631,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
                                    "path": rel, "size": size})
             return
         try:
-            with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+            with open(abs_path, encoding="utf-8", errors="replace") as f:
                 content = f.read()
         except OSError as e:
             self._send_json(500, {"error": f"read failed: {e}"})
@@ -7949,7 +7950,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
     # Databricks job-run log auto-download
     # ------------------------------------------------------------------ #
     def _dbx_query_env(self):
-        from urllib.parse import urlparse, parse_qs
+        from urllib.parse import parse_qs, urlparse
         qs = parse_qs(urlparse(self.path).query)
         return _dbx_env_ok((qs.get("env") or [""])[0]), qs
 
@@ -8179,7 +8180,7 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             except RuntimeError as e:
                 self._bad_request(str(e))
                 return
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:
                 self._server_error(f"{type(e).__name__}: {e}")
                 return
             self._send_json(200, entry)
@@ -8222,7 +8223,7 @@ def serve_spa(port: int = PORT) -> None:
         bar = "=" * 60
         print(f"\n{bar}")
         print(f"  Perf Runner available at: http://localhost:{port}")
-        print(f"  Per-report password protection only (no SPA login)")
+        print("  Per-report password protection only (no SPA login)")
         print(f"  Reports persisted under: {REPORTS_DIR}")
         if (backfill_stats["restyled"]
                 or backfill_stats["passwords_scrubbed"]
@@ -8234,7 +8235,7 @@ def serve_spa(port: int = PORT) -> None:
             )
         if backfill_stats["errors"]:
             print(f"  Backfill errors: {backfill_stats['errors']}")
-        print(f"  Press Ctrl+C to stop the server")
+        print("  Press Ctrl+C to stop the server")
         print(f"{bar}\n")
         try:
             httpd.serve_forever()
