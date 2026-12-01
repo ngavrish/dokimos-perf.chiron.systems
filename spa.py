@@ -812,15 +812,6 @@ _RP_LAUNCH_ID_RE = re.compile(r"ReportPortal Launch ID:\s*(\S+)")
 
 
 def _extract_rp_url(output_line: str) -> tuple[str, bool] | None:
-    """Find a Report Portal launch URL in (or derivable from) `output_line`.
-
-    Returns ``(url, is_numeric)`` or ``None``. ``is_numeric`` is True when the
-    URL uses Report Portal's numeric launch id (the form the UI deep-link
-    actually resolves) rather than the launch UUID -- the suite prints the UUID
-    (`ReportPortal Launch ID:`) *before* the numeric id (`launch_info: {... 'id': N ...}`),
-    so the caller uses this flag to upgrade a provisional UUID link to the numeric one.
-
-    Preference: a full printed URL > numeric launch_info id > UUID Launch ID."""
     printed_url = _RP_URL_RE.search(output_line)
     if printed_url:
         return (printed_url.group(1), True)
@@ -1036,10 +1027,6 @@ class PerfDiscovery:
 
 
 def _scan_feature_file(path: str) -> list[FeatureScenario]:
-    """Static parse of one .feature file -> a list of scenarios with
-    ``title``, ``tags`` (feature tags inherited) and ``count``. A Scenario
-    Outline contributes one per Examples data row (header excluded); a plain
-    Scenario counts as one. Best-effort, not a full behave parser."""
     try:
         with open(path, encoding="utf-8", errors="replace") as feature_file:
             lines = feature_file.read().splitlines()
@@ -1138,7 +1125,6 @@ def _parse_tests_filter(filter_text: str | None) -> tuple[list[str], list[str]]:
 
 
 def _name_match(scenario_title: str, patterns: list[str]) -> bool:
-    """True if `scenario_title` matches any --name pattern (behave uses regex search)."""
     if not patterns:
         return True
     return any(_pattern_hit(pattern, scenario_title) for pattern in patterns)
@@ -1148,7 +1134,7 @@ def _pattern_hit(pattern: str, scenario_title: str) -> bool:
     try:
         return bool(re.search(pattern, scenario_title))
     except re.error:
-        return pattern in scenario_title        # fall back to substring on a bad regex
+        return pattern in scenario_title
 
 
 def _normalize_tag(tag: str) -> str:
@@ -1266,7 +1252,6 @@ SECONDS_PER_MINUTE = 60
 
 
 class _RunLogBuffer:
-    """Batches streamed output lines; one pipelines.json write per flush."""
 
     def __init__(self, pipeline_id: str) -> None:
         self.pipeline_id = pipeline_id
@@ -1286,7 +1271,6 @@ class _RunLogBuffer:
 
 
 class _ScenarioProgress:
-    """Counts distinct "Running Scenario <name>" lines and derives a rate-based ETA."""
 
     def __init__(self, total: int, buffer: _RunLogBuffer) -> None:
         self.total = total
@@ -1364,7 +1348,6 @@ def _announce_regression_start(pipeline_id: str, rec: JsonObject) -> list[str]:
 
 
 def _prepare_docker_run(pipeline_id: str, rec: JsonObject) -> tuple[list[str], dict[str, str | None]] | None:
-    """Pre-flight for the docker surface; None means the pipeline was already marked failed."""
     _log_scenario_discovery(pipeline_id)
     assets = _discover_docker_assets()
     if not assets["dockerfile"]:
@@ -1401,7 +1384,6 @@ def _prepare_docker_run(pipeline_id: str, rec: JsonObject) -> tuple[list[str], d
 
 def _stream_run_output(pipeline_id: str, proc: subprocess.Popen[str], assets: dict[str, str | None],
                        progress: _ScenarioProgress, buffer: _RunLogBuffer) -> bool:
-    """Read the process output into the pipeline log. False if the loop crashed."""
     image_missing_hint_emitted = False
     rp_url_found: str | None = None
     rp_url_locked = False
@@ -2601,7 +2583,7 @@ def _format_run_window(start_iso: str | None, end_iso: str | None) -> str | None
             return None
 
     def _off(moment: datetime) -> str:
-        offset = moment.strftime('%z')  # e.g. +0200 (empty if naive)
+        offset = moment.strftime('%z')
         return f" (UTC{offset[:3]}:{offset[3:]})" if offset else ""
 
     start_dt, end_dt = _parse(start_iso), _parse(end_iso)
@@ -3108,7 +3090,6 @@ def epoch_ms_to_iso(epoch_ms: int | None) -> str | None:
 
 
 def _dbx_recent_runs(env: str, job_id: int, limit: int = 25) -> list[DbxRun]:
-    """Normalized recent runs for a job."""
     client = dbx_client(env)
     return [
         DbxRun(
@@ -7752,7 +7733,6 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_tests_tree(self) -> None:
         if not TESTS_DIR or not os.path.isdir(TESTS_DIR):
-            # Deliberately minimal: do NOT leak the configured path.
             self._send_json(503, {"error": "tests browser unavailable"})
             return
         tree = _build_tests_tree(TESTS_DIR)
@@ -7888,8 +7868,6 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             status_counts[status] = status_counts.get(status, 0) + 1
             progress = object_field(member, "progress")
             scenarios_done += coerce_int(progress.get("done"), 0)
-            # Prefer the live/actual total from progress; fall back to the
-            # pre-run @perf estimate only before a run produces any.
             scenarios_total += coerce_int(progress.get("total") or member.get("scenario_count"), 0)
             if status == "running":
                 eta_sec += coerce_int(progress.get("eta_sec") or member.get("est_runtime_sec"), 0)
@@ -7977,8 +7955,8 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             group["report_status"] = "none"
             group["report_error"] = None
             if dbx_specified:
-                group["report_dbx_dir"] = dbx_dir      # consumed by _run_group_report
-                group["report_dbx_temp"] = dbx_temp     # rmtree'd after generation if True
+                group["report_dbx_dir"] = dbx_dir
+                group["report_dbx_temp"] = dbx_temp
             _save_groups(groups)
         _group_report_passwords.pop(gid, None)
         _check_group_completions()
@@ -8234,7 +8212,6 @@ class _SpaHandler(http.server.BaseHTTPRequestHandler):
             self._bad_request("expected non-empty 'urls' array")
             return
         # Flatten + dedupe: each element may itself be a comma-separated
-        # list, matching the CLI form. Preserve order, drop empties, trim.
         urls = list(dict.fromkeys(
             fragment.strip()
             for element in string_list(requested)
